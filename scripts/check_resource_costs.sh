@@ -16,7 +16,6 @@
 # opt out explicitly (e.g. for local work on unrelated changes).
 #
 # Usage: scripts/check_resource_costs.sh
-=======
 
 set -euo pipefail
 

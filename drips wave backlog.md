@@ -1,6 +1,8 @@
 # SoroWill (Williams) — Drips Wave GitHub Issue Backlog
 
-Publication complete: **zero unpublished issue drafts remain**. All 79 eligible drafts have verified GitHub mappings in [publication report](github-issue-publication-report.md); duplicate ISSUE-122 was consolidated into ISSUE-064. Earlier investigation counts below are historical.
+**Current inventory (2026-12-14).** Zero unpublished drafts remain. The 129 historical publication rows are retained below. The publication update records the GitHub issue numbers for the latest 150 drafts.
+
+Historical publication checkpoint: **zero unpublished issue drafts remain**. All 79 eligible drafts have verified GitHub mappings in [publication report](github-issue-publication-report.md); duplicate ISSUE-122 was consolidated into ISSUE-064. Earlier investigation counts below are historical.
 
 
 **Repository:** `williams-contracts`  
@@ -400,5 +402,6 @@ All modifications are local and unstaged. No commit, push, issue publication, PR
 
 ---
 
-# New local issue drafts
+# Publication update
 
+All 150 drafts from ISSUE-131 through ISSUE-280 were published in order as GitHub issues [#368](https://github.com/willi-d7/williams-contracts/issues/368) through [#517](https://github.com/willi-d7/williams-contracts/issues/517). No local drafts remain.

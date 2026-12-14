@@ -84,15 +84,6 @@ assert_calls() {
   fi
 }
 
-# assert_no_calls <stub>
-assert_no_calls() {
-  local stub=$1
-  if [ -s "${CASE_DIR}/calls/${stub}.log" ]; then
-    log "  FAIL: expected no ${stub} invocations"
-    return 1
-  fi
-}
-
 # assert_clean <path> — verifies a temporary artifact was removed.
 assert_clean() {
   local path=$1

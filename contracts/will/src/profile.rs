@@ -39,7 +39,6 @@
 //! total ledger footprint is `read_entries + write_entries`. `memory` is the
 //! host memory budget consumed by the invocation and is reported separately
 //! from the ledger byte columns.
-=======
 //!
 //! # Platform parameters
 //!
