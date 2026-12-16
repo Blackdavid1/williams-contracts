@@ -77,6 +77,28 @@ jobs:
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
           echo "Running targets: $targets for ${seconds}s each"
 
+      # Record enough metadata to replay a fuzz finding (issue #381): tool
+      # versions, resolved targets, commit SHA and the replay command are
+      # written to a synthetic artifact alongside any crash inputs.
+      - name: Record replay metadata
+        run: |
+          mkdir -p fuzz/artifacts
+          metadata="fuzz/artifacts/replay-metadata.txt"
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "rustc: $(rustc --version)"
+            echo "cargo: $(cargo --version)"
+            echo "cargo-fuzz: $(cargo fuzz --version)"
+            echo "targets: ${{ steps.params.outputs.targets }}"
+            echo "max_total_time: ${{ steps.params.outputs.seconds }}"
+            echo "replay:"
+            for target in ${{ steps.params.outputs.targets }}; do
+              echo "  cargo +nightly fuzz run $target fuzz/artifacts/$target/<crash-file>"
+            done
+          } > "$metadata"
+          cat "$metadata"
+=======
+
       - name: Run bounded fuzz campaign
         id: fuzz
         continue-on-error: true
@@ -100,7 +122,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-artifacts-${{ github.run_id }}
-          path: fuzz/artifacts/
+          path: |
+            fuzz/artifacts/
+            fuzz/artifacts/replay-metadata.txt
           if-no-files-found: ignore
           retention-days: 14
 
@@ -108,7 +132,8 @@ jobs:
         if: steps.fuzz.outcome == 'failure'
         run: |
           echo "::error::One or more fuzz targets failed. Download the fuzz-artifacts artifact and replay with:"
-          echo "  cargo fuzz run <target> fuzz/artifacts/<target>/<crash-file>"
+          echo "  cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>"
+          echo "Tool versions, commit SHA and per-target replay commands are recorded in fuzz/artifacts/replay-metadata.txt."
           echo "Review crash inputs for sensitive data before sharing them."
           exit 1
 
