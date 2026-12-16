@@ -36,13 +36,19 @@ end_case() {
 
 # install_stub <name> <exit-code> [stdout-text]
 # Creates a stub executable that records its invocation and exits with the
-# given code. Invocations are appended to ${CASE_DIR}/calls/<name>.log.
+# given code. Every invocation is appended to the single ordered journal
+# ${CASE_DIR}/calls/journal as "<name>" followed by each argument NUL-delimited,
+# so inter-command order and argument boundaries are both preserved.
 install_stub() {
   local name=$1 code=$2 out=${3:-}
   local path="${CASE_DIR}/bin/${name}"
   {
     printf '#!/usr/bin/env bash\n'
-    printf 'printf "%%s\\n" "$*" >> "%s/calls/%s.log"\n' "${CASE_DIR}" "${name}"
+    printf '{\n'
+    printf '  printf "%%s\\0" %q\n' "${name}"
+    printf '  for arg in "$@"; do printf "%%s\\0" "$arg"; done\n'
+    printf '  printf "\\0"\n'
+    printf '} >> "%s/calls/journal"\n' "${CASE_DIR}"
     if [ -n "${out}" ]; then
       printf 'printf "%%s\\n" %q\n' "${out}"
     fi
@@ -69,19 +75,51 @@ assert_exit() {
   fi
 }
 
-# assert_calls <stub> <expected-lines...> — verifies recorded invocation order.
+# assert_calls <stub> [args...] [-- <stub> [args...]]...
+# Verifies the ordered invocation journal. Each expected invocation is a stub
+# name optionally followed by its arguments; separate invocations with "--".
+# Argument boundaries are compared exactly (NUL-delimited in the journal).
 assert_calls() {
-  local stub=$1; shift
-  local log_file="${CASE_DIR}/calls/${stub}.log"
-  local actual expected
-  actual=$(cat "${log_file}" 2>/dev/null || true)
-  expected=$(printf '%s\n' "$@")
-  if [ "${actual}" != "${expected}" ]; then
-    log "  FAIL: unexpected ${stub} invocations"
-    log "    expected: ${expected//$'\n'/ | }"
-    log "    actual:   ${actual//$'\n'/ | }"
+  local journal="${CASE_DIR}/calls/journal"
+  local -a actual=() expected=()
+  local -a cur=()
+  local entry arg
+  if [ -f "${journal}" ]; then
+    while IFS= read -r -d '' entry; do
+      if [ -z "${entry}" ]; then
+        actual+=("$(printf '%s\x1f' "${cur[@]}")")
+        cur=()
+      else
+        cur+=("${entry}")
+      fi
+    done < "${journal}"
+  fi
+  for arg in "$@"; do
+    if [ "${arg}" = "--" ]; then
+      expected+=("$(printf '%s\x1f' "${cur[@]}")")
+      cur=()
+    else
+      cur+=("${arg}")
+    fi
+  done
+  if [ "${#cur[@]}" -gt 0 ]; then
+    expected+=("$(printf '%s\x1f' "${cur[@]}")")
+  fi
+  if [ "${#actual[@]}" -ne "${#expected[@]}" ]; then
+    log "  FAIL: unexpected invocation count"
+    log "    expected: ${expected[*]:-<none>}"
+    log "    actual:   ${actual[*]:-<none>}"
     return 1
   fi
+  local i
+  for ((i = 0; i < ${#expected[@]}; i++)); do
+    if [ "${actual[i]}" != "${expected[i]}" ]; then
+      log "  FAIL: unexpected invocation order/arguments at position $((i + 1))"
+      log "    expected: ${expected[i]//$'\x1f'/ }"
+      log "    actual:   ${actual[i]//$'\x1f'/ }"
+      return 1
+    fi
+  done
 }
 
 # assert_clean <path> — verifies a temporary artifact was removed.
@@ -99,7 +137,17 @@ run_case() {
   local name=$1 fn=$2
   begin_case
   local rc=0
-  ( set -e; "${fn}" ) || rc=$?
+  # Run the case in a subshell with `set -e` and record its status explicitly
+  # inside the subshell so an intermediate assertion failure cannot be masked
+  # by later commands or by the surrounding OR list.
+  (
+    set -e
+    "${fn}"
+    printf '%s' "$?" > "${CASE_DIR}/.rc"
+  ) || rc=$?
+  if [ -f "${CASE_DIR}/.rc" ]; then
+    rc=$(cat "${CASE_DIR}/.rc")
+  fi
   end_case
   if [ "${rc}" -eq 0 ]; then
     PASS=$((PASS + 1))
@@ -166,10 +214,53 @@ self_test_order_detection() {
   install_stub alpha 0
   install_stub beta 0
   run_in_case bash -c '"${0}/bin/beta"; "${0}/bin/alpha"' "${CASE_DIR}" >/dev/null 2>&1 || true
-  if assert_calls alpha beta >/dev/null 2>&1; then
+  if assert_calls alpha -- beta >/dev/null 2>&1; then
     log "  FAIL: order self-test did not detect wrong order"
     return 1
   fi
+}
+
+# Proves that both permutations are distinguishable in a single journal.
+self_test_order_permutations() {
+  install_stub alpha 0
+  install_stub beta 0
+  run_in_case bash -c '"${0}/bin/alpha" one "two three"; "${0}/bin/beta" four' "${CASE_DIR}" >/dev/null 2>&1 || true
+  assert_calls alpha one "two three" -- beta four >/dev/null 2>&1 || {
+    log "  FAIL: alpha-before-beta permutation not recognized"
+    return 1
+  }
+  if assert_calls beta four -- alpha one "two three" >/dev/null 2>&1; then
+    log "  FAIL: beta-before-alpha permutation wrongly accepted"
+    return 1
+  fi
+  begin_case
+  install_stub alpha 0
+  install_stub beta 0
+  run_in_case bash -c '"${0}/bin/beta" four; "${0}/bin/alpha" one "two three"' "${CASE_DIR}" >/dev/null 2>&1 || true
+  assert_calls beta four -- alpha one "two three" >/dev/null 2>&1 || {
+    log "  FAIL: beta-before-alpha permutation not recognized"
+    return 1
+  }
+  if assert_calls alpha one "two three" -- beta four >/dev/null 2>&1; then
+    log "  FAIL: alpha-before-beta permutation wrongly accepted"
+    return 1
+  fi
+}
+
+# Proves that an intermediate assertion failure fails the outer case even when
+# later commands succeed.
+self_test_intermediate_failure() {
+  local rc=0
+  run_case "self-test: intermediate failure probe" _self_test_intermediate_probe || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    log "  FAIL: intermediate assertion failure was masked"
+    return 1
+  fi
+}
+
+_self_test_intermediate_probe() {
+  assert_exit 1 2 "intermediate assertion" || return 1
+  true
 }
 
 # Proves that an ignored exit code fails the suite.
@@ -196,6 +287,8 @@ self_test_cleanup_detection() {
 
 main() {
   run_case "self-test: order detection" self_test_order_detection
+  run_case "self-test: order permutations" self_test_order_permutations
+  run_case "self-test: intermediate failure" self_test_intermediate_failure
   run_case "self-test: exit detection" self_test_exit_detection
   run_case "self-test: cleanup detection" self_test_cleanup_detection
   run_case "export-spec: success" export_spec_success
