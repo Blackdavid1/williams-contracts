@@ -5413,6 +5413,20 @@ impl WillContract {
         storage::paginate_history(&env, will_id, cursor, limit)
     }
 
+    /// Returns the retained-history bounds for `will_id` (#304).
+    ///
+    /// Clients paging the audit trail with [`Self::get_will_history_page`] or
+    /// [`Self::get_will_history_page_v2`] can use this metadata to tell an
+    /// in-range cursor from one that predates the retention window, without
+    /// fetching the trail itself.
+    ///
+    /// The returned metadata reports the retained entry count and the
+    /// first/last retained sequence numbers (all `u64`). Existing history page
+    /// results are unchanged by this entrypoint.
+    pub fn get_will_history_bounds(env: Env, will_id: u64) -> storage::HistoryBounds {
+        storage::history_bounds(&env, will_id)
+    }
+
     /// Archives a Released or Cancelled will, removing it from active
     /// storage and indexes so it no longer appears in owner/beneficiary
     /// queries. The archived will data will eventually be garbage-collected
@@ -5741,9 +5755,46 @@ impl WillContract {
         beneficiaries_to_split: Vec<Beneficiary>,
         tokens: Vec<(Address, i128)>,
     ) -> u64 {
+        // The `Allocation` on each entry of `beneficiaries_to_split` is
+        // **ignored**: only the addresses influence the split. The child's
+        // allocations are taken from the source will's entries and
+        // renormalised. Prefer [`Self::split_will_by_addresses`] for a request
+        // type that carries only the fields that matter.
+        let mut addresses: Vec<Address> = Vec::new(&env);
+        for b in beneficiaries_to_split.iter() {
+            addresses.push_back(b.address.clone());
+        }
+        Self::split_will_internal(&env, will_id, &owner, &addresses, &tokens)
+    }
+
+    /// Address-only counterpart to [`Self::split_will`] (#306).
+    ///
+    /// Accepts a [`SplitSelection`] carrying only the addresses to move, so
+    /// clients do not have to encode allocation values the contract discards.
+    /// Validation, custody, allocations, indexes and events are identical to
+    /// [`Self::split_will`] for an equivalent address selection.
+    pub fn split_will_by_addresses(
+        env: Env,
+        will_id: u64,
+        owner: Address,
+        selection: SplitSelection,
+        tokens: Vec<(Address, i128)>,
+    ) -> u64 {
+        Self::split_will_internal(&env, will_id, &owner, &selection.addresses, &tokens)
+    }
+
+    /// Shared implementation behind [`Self::split_will`] and
+    /// [`Self::split_will_by_addresses`].
+    fn split_will_internal(
+        env: &Env,
+        will_id: u64,
+        owner: &Address,
+        beneficiaries_to_split: &Vec<Address>,
+        tokens: &Vec<(Address, i128)>,
+    ) -> u64 {
         owner.require_auth();
-        let mut source = load_owned(&env, will_id, &owner);
-        assert_status(&env, &source, WillStatus::Active, WillError::WillNotActive);
+        let mut source = load_owned(env, will_id, owner);
+        assert_status(env, &source, WillStatus::Active, WillError::WillNotActive);
 
         // Reject the split if the source will has any unrevealed hashed
         // beneficiaries (#58). A split subtracts token balances from the
@@ -5753,23 +5804,23 @@ impl WillContract {
         // behaviour is to refuse the split outright, matching the treatment
         // of merge_wills (MergeWithHashedBeneficiaries / code 47).
         if !source.hashed_beneficiaries.is_empty() {
-            panic_with_error!(&env, WillError::InvalidSplit);
+            panic_with_error!(env, WillError::InvalidSplit);
         }
 
         if tokens.is_empty() || tokens.len() > MAX_TOKENS {
-            panic_with_error!(&env, WillError::InvalidTokenCount);
+            panic_with_error!(env, WillError::InvalidTokenCount);
         }
         if beneficiaries_to_split.is_empty() {
-            panic_with_error!(&env, WillError::InvalidSplit);
+            panic_with_error!(env, WillError::InvalidSplit);
         }
-        split_uniqueness_check::assert_split_addresses_unique(&env, &beneficiaries_to_split);
+        split_uniqueness_check::assert_split_addresses_unique(env, beneficiaries_to_split);
 
         // Accumulate requested amounts per token (duplicates are additive),
         // then verify each against what the source will actually holds.
-        let mut child_balances: Map<Address, i128> = Map::new(&env);
+        let mut child_balances: Map<Address, i128> = Map::new(env);
         for (token_addr, amt) in tokens.iter() {
             if amt <= 0 {
-                panic_with_error!(&env, WillError::ZeroAmount);
+                panic_with_error!(env, WillError::ZeroAmount);
             }
             let prev = child_balances.get(token_addr.clone()).unwrap_or(0);
             child_balances.set(token_addr, prev + amt);
@@ -5777,7 +5828,7 @@ impl WillContract {
         for (token_addr, amt) in child_balances.iter() {
             let held = source.balances.get(token_addr.clone()).unwrap_or(0);
             if amt > held {
-                panic_with_error!(&env, WillError::InsufficientBalance);
+                panic_with_error!(env, WillError::InsufficientBalance);
             }
         }
 
@@ -5791,7 +5842,7 @@ impl WillContract {
         // The allocation used for the child is therefore the source entry's,
         // not the caller's; percentages are renormalised afterwards.
         if beneficiaries_to_split.len() > MAX_BENEFICIARIES {
-            panic_with_error!(&env, WillError::TooManyBeneficiaries);
+            panic_with_error!(env, WillError::TooManyBeneficiaries);
         }
 
         // A repeated address would silently collapse in the filter below and
@@ -5801,24 +5852,24 @@ impl WillContract {
         // `InvalidSplit`) makes sense here: the caller supplied an invalid
         // beneficiary list, same as in `create_will`.
         split_uniqueness_check::assert_no_duplicate_beneficiary_addresses(
-            &env,
-            &beneficiaries_to_split,
+            env,
+            beneficiaries_to_split,
         );
 
         // Verify every address in beneficiaries_to_split actually exists on
         // the source will before attempting the split.
         for s in beneficiaries_to_split.iter() {
-            if !names_address(&source.beneficiaries, &s.address) {
-                panic_with_error!(&env, WillError::BeneficiaryNotFound);
+            if !names_address(&source.beneficiaries, &s) {
+                panic_with_error!(env, WillError::BeneficiaryNotFound);
             }
         }
 
-        let mut remaining_beneficiaries: Vec<Beneficiary> = Vec::new(&env);
-        let mut source_split: Vec<Beneficiary> = Vec::new(&env);
+        let mut remaining_beneficiaries: Vec<Beneficiary> = Vec::new(env);
+        let mut source_split: Vec<Beneficiary> = Vec::new(env);
         for b in source.beneficiaries.iter() {
             let mut being_split = false;
             for s in beneficiaries_to_split.iter() {
-                if s.address == b.address {
+                if *s == b.address {
                     being_split = true;
                     // Take the allocation from the source entry, not the
                     // caller-supplied one.
@@ -5833,13 +5884,13 @@ impl WillContract {
 
         // The source will must keep at least one beneficiary.
         if remaining_beneficiaries.is_empty() {
-            panic_with_error!(&env, WillError::InvalidSplit);
+            panic_with_error!(env, WillError::InvalidSplit);
         }
 
         // Renormalise each side's `Allocation::Percentage` entries so they sum
         // to 10,000 bps again; `FixedAmount` entries pass through unchanged.
-        let normalised_remaining = renormalize_percentages(&env, &remaining_beneficiaries);
-        let normalised_split = renormalize_percentages(&env, &source_split);
+        let normalised_remaining = renormalize_percentages(env, &remaining_beneficiaries);
+        let normalised_split = renormalize_percentages(env, &source_split);
 
         // Move every requested token amount out of the source's balances and
         // into the child's. `token`/`balance` mirror the primary (first)
@@ -5899,8 +5950,8 @@ impl WillContract {
 
         // Remove split-off beneficiaries from the source index and add them to
         // the child's index.
-        for b in beneficiaries_to_split.iter() {
-            storage::remove_beneficiary_index(&env, &b.address, will_id);
+        for addr in beneficiaries_to_split.iter() {
+            storage::remove_beneficiary_index(env, &addr, will_id);
         }
 
         source.beneficiaries = normalised_remaining;
@@ -7526,6 +7577,16 @@ fn distribute(env: &Env, will: &mut Will, keeper: &Option<Address>) {
     }
 
     events::inheritance_released(env, will.id, token_count, count);
+}
+
+/// Address-only split selection request (#306).
+///
+/// Carries only the addresses to move to the child will; allocations are
+/// always taken from the source will's entries and renormalised.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SplitSelection {
+    pub addresses: Vec<Address>,
 }
 
 /// Per-id outcome of [`WillContract::get_wills_diagnostics`] (#240).

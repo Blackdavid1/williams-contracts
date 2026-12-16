@@ -647,6 +647,70 @@ pub struct WillStatusTransition {
     pub seq: u64,
 }
 
+/// Retained bounds of a will's on-chain history trail (issue #304).
+///
+/// Returned by
+/// [`WillContract::get_will_history_bounds`](crate::WillContract::get_will_history_bounds)
+/// so a client paging through `get_will_history_page` can tell whether a
+/// cursor it holds still points inside the retained window or has fallen
+/// behind it because `storage::MAX_HISTORY_ENTRIES` trimmed older entries.
+///
+/// # Semantics
+///
+/// - **Empty trail** (`retained_count == 0`): the will has no retained
+///   history entries. `first_seq` and `last_seq` are both `None`. This is the
+///   state of a freshly created will before any transition is recorded, and
+///   also the state of a will whose trail was explicitly archived (see
+///   below). A client holding any cursor against an empty trail should treat
+///   it as "no entries to read", not as a gap.
+/// - **Missing trail**: a will that does not exist (or whose record cannot be
+///   decoded) has no history at all. The entry point returns the same
+///   all-`None`/zero bounds as an empty trail; callers that need to
+///   distinguish "will absent" from "will present but no history" should
+///   check the will lookup first.
+/// - **Explicitly archived trail** (`archived == true`): the trail was
+///   deliberately cleared/archived (for example when a will is settled and
+///   its history is no longer retained). `retained_count` is `0` and both
+///   sequence bounds are `None`. `archived` lets a client distinguish this
+///   from a never-populated trail so it can report "history archived" rather
+///   than "no history yet".
+/// - **Populated trail** (`retained_count > 0`): `first_seq` is the `seq` of
+///   the oldest retained entry and `last_seq` is the `seq` of the newest
+///   retained entry. Both are `u64` and are inclusive.
+///
+/// # Detecting a trimmed gap
+///
+/// A client that has previously observed an entry with sequence `c` can
+/// compare it against the bounds:
+///
+/// - `c >= first_seq` (and `c <= last_seq`): the cursor is **in range**; the
+///   next page from `c` continues the retained trail without a gap.
+/// - `c < first_seq`: the cursor is **behind the retention window**; entries
+///   after `c` and before `first_seq` have been trimmed and the client must
+///   treat the trail as having a gap.
+/// - `c > last_seq`: the cursor is **ahead of** the retained trail (for
+///   example a future cursor); no entries are returned and the client should
+///   not assume a gap.
+///
+/// The bounds are computed from the stored trail metadata only and never
+/// require reading the full registry.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WillHistoryBounds {
+    /// Number of history entries currently retained for the will.
+    pub retained_count: u32,
+    /// Sequence number of the oldest retained entry, or `None` when the trail
+    /// is empty, missing, or archived.
+    pub first_seq: Option<u64>,
+    /// Sequence number of the newest retained entry, or `None` when the trail
+    /// is empty, missing, or archived.
+    pub last_seq: Option<u64>,
+    /// True when the trail was explicitly archived/cleared rather than never
+    /// populated. When `true`, `retained_count` is `0` and both sequence
+    /// bounds are `None`.
+    pub archived: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

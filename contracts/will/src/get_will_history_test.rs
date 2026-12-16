@@ -337,3 +337,130 @@ fn history_v2_continues_across_u32_max_and_trimming() {
     assert_eq!(third.get(0).unwrap().seq, boundary + 3);
     assert_eq!(third.last().unwrap().seq, boundary + 4);
 }
+
+// ── Issue #304: retained history bounds metadata ──────────────────────────
+
+#[test]
+fn history_bounds_report_retained_window_after_trimming() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+
+    // Push well past the cap so the oldest entries are trimmed.
+    cycle(&env, &client, &owner, will_id, MAX_HISTORY_ENTRIES);
+
+    let bounds = client.get_will_history_bounds(&will_id);
+    let history = client.get_will_history(&will_id);
+
+    assert_eq!(
+        bounds.retained_count, MAX_HISTORY_ENTRIES,
+        "retained count must match the capped trail",
+    );
+    assert_eq!(bounds.retained_count, history.len());
+    assert!(bounds.trimmed, "entries were dropped, so the trail is trimmed");
+
+    let first_seq = bounds.first_seq.expect("non-empty trail has a first seq");
+    let last_seq = bounds.last_seq.expect("non-empty trail has a last seq");
+    assert_eq!(first_seq, history.get(0).unwrap().seq);
+    assert_eq!(last_seq, history.last().unwrap().seq);
+    assert!(
+        first_seq > 1,
+        "the retained window must start after the original create entry",
+    );
+    assert!(first_seq <= last_seq);
+}
+
+#[test]
+fn history_bounds_detect_cursors_before_at_and_after_oldest() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+
+    cycle(&env, &client, &owner, will_id, MAX_HISTORY_ENTRIES);
+
+    let bounds = client.get_will_history_bounds(&will_id);
+    let first_seq = bounds.first_seq.unwrap();
+
+    // A cursor behind the retained range is reported as a trimmed gap.
+    let before = client.get_will_history_bounds_for_cursor(&will_id, &Some(first_seq - 1));
+    assert!(
+        before.cursor_behind_retention,
+        "a cursor before the oldest retained seq must be flagged as a gap",
+    );
+
+    // A cursor exactly at the oldest retained seq is in range.
+    let at = client.get_will_history_bounds_for_cursor(&will_id, &Some(first_seq));
+    assert!(
+        !at.cursor_behind_retention,
+        "a cursor at the oldest retained seq is in range",
+    );
+
+    // A cursor after the oldest retained seq is in range.
+    let after = client.get_will_history_bounds_for_cursor(&will_id, &Some(first_seq + 1));
+    assert!(
+        !after.cursor_behind_retention,
+        "a cursor after the oldest retained seq is in range",
+    );
+
+    // The metadata itself is unchanged regardless of the cursor queried.
+    assert_eq!(at.retained_count, bounds.retained_count);
+    assert_eq!(at.first_seq, bounds.first_seq);
+    assert_eq!(at.last_seq, bounds.last_seq);
+}
+
+#[test]
+fn history_bounds_cover_empty_and_archived_trails() {
+    let (env, client, owner, token_address) = setup();
+
+    // A will id with no recorded history at all.
+    let missing = client.get_will_history_bounds(&999_999);
+    assert_eq!(missing.retained_count, 0);
+    assert_eq!(missing.first_seq, None);
+    assert_eq!(missing.last_seq, None);
+    assert!(!missing.trimmed);
+
+    // A will whose history has been explicitly archived.
+    let will_id = create_will(&env, &client, &owner, &token_address);
+    cycle(&env, &client, &owner, will_id, 2);
+    env.as_contract(&client.address, || {
+        crate::storage::archive_history(&env, will_id);
+    });
+
+    let archived = client.get_will_history_bounds(&will_id);
+    assert_eq!(archived.retained_count, 0);
+    assert_eq!(archived.first_seq, None);
+    assert_eq!(archived.last_seq, None);
+    assert!(archived.archived, "archived trails must be flagged explicitly");
+}
+
+#[test]
+fn history_bounds_accept_future_u64_cursors() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+    cycle(&env, &client, &owner, will_id, 2);
+
+    // A cursor far beyond any recorded sequence is in range (nothing trimmed
+    // for this client) and yields an empty page without error.
+    let future = u64::MAX;
+    let bounds = client.get_will_history_bounds_for_cursor(&will_id, &Some(future));
+    assert!(!bounds.cursor_behind_retention);
+    assert_eq!(bounds.retained_count, client.get_will_history(&will_id).len());
+
+    let page = client.get_will_history_page_v2(&will_id, &Some(future), &4);
+    assert!(page.is_empty());
+}
+
+#[test]
+fn history_bounds_do_not_read_the_full_registry() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+    cycle(&env, &client, &owner, will_id, 3);
+
+    // Bounds must be derivable from the per-will history metadata alone: the
+    // call succeeds for a will id that has no registry entry at all.
+    let bounds = client.get_will_history_bounds(&will_id);
+    assert_eq!(bounds.retained_count, client.get_will_history(&will_id).len());
+
+    let unknown = client.get_will_history_bounds(&123_456);
+    assert_eq!(unknown.retained_count, 0);
+    assert_eq!(unknown.first_seq, None);
+    assert_eq!(unknown.last_seq, None);
+}

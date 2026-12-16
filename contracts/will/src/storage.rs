@@ -1964,6 +1964,70 @@ pub fn get_history(env: &Env, will_id: u64) -> Vec<WillStatusTransition> {
     history.unwrap_or_else(|| Vec::new(env))
 }
 
+/// Returns the retained-history bounds for `will_id` (#304).
+///
+/// Reads only the `WillHistory` entry (plus the archived marker to tell an
+/// explicitly archived trail apart from a missing one) — it never scans the
+/// will registry, so its read footprint is constant regardless of how many
+/// wills exist.
+///
+/// # Semantics
+///
+/// - **Retained**: the trail holds at least one entry. `retained_count` is the
+///   number of entries currently stored (at most [`MAX_HISTORY_ENTRIES`]),
+///   `first_seq` is the smallest retained `seq` and `last_seq` the largest.
+///   A client can compare a cursor against `first_seq` to detect a trimmed
+///   gap: a cursor strictly below `first_seq - 1` predates the retention
+///   window, so entries between the cursor and `first_seq` were dropped.
+/// - **Empty**: the will exists (or the trail was never written) but no
+///   entries are retained. `retained_count == 0`, both bounds are `None`.
+/// - **Archived**: the will was explicitly archived via [`archive_will`],
+///   which drops its trail. Reported with `archived == true` so callers do
+///   not conflate it with a never-written trail.
+///
+/// All sequence bounds are `u64`, matching the widened cursor type used by
+/// [`paginate_history`] (#205), so future cursor widening needs no change
+/// here.
+pub fn history_bounds(env: &Env, will_id: u64) -> crate::types::HistoryBounds {
+    let archived = env
+        .storage()
+        .persistent()
+        .has(&DataKey::ArchivedWill(will_id));
+    let history: Vec<WillStatusTransition> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::WillHistory(will_id))
+        .unwrap_or_else(|| Vec::new(env));
+
+    let retained_count = history.len();
+    if retained_count == 0 {
+        return crate::types::HistoryBounds {
+            retained_count: 0,
+            first_seq: None,
+            last_seq: None,
+            archived,
+        };
+    }
+
+    let mut first_seq = u64::MAX;
+    let mut last_seq = 0u64;
+    for entry in history.iter() {
+        if entry.seq < first_seq {
+            first_seq = entry.seq;
+        }
+        if entry.seq > last_seq {
+            last_seq = entry.seq;
+        }
+    }
+
+    crate::types::HistoryBounds {
+        retained_count,
+        first_seq: Some(first_seq),
+        last_seq: Some(last_seq),
+        archived,
+    }
+}
+
 /// Returns a bounded page of `will_id`'s audit trail, oldest-first.
 ///
 /// `cursor` is an optional sequence number (`WillStatusTransition::seq`).
@@ -1978,6 +2042,10 @@ pub fn get_history(env: &Env, will_id: u64) -> Vec<WillStatusTransition> {
 /// entries are dropped, no existing `seq` value shifts, so a client that
 /// stored the seq of the last-seen entry will never skip or re-read entries
 /// on the next call (#59).
+///
+/// The returned page is unchanged by [`history_bounds`] (#304): bounds are a
+/// separate, read-only diagnostic that lets a client detect a trimmed gap
+/// before paging.
 pub fn paginate_history(
     env: &Env,
     will_id: u64,
