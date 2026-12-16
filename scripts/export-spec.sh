@@ -28,7 +28,8 @@
 # STELLAR_BIN overrides the exporter binary (used by the tests).
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="${EXPORT_SPEC_ROOT:-${REPO_ROOT:-$PWD}}"
+ROOT_DIR="$(cd "$ROOT_DIR" && pwd)"
 cd "$ROOT_DIR"
 
 usage() {

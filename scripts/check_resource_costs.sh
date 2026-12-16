@@ -19,7 +19,12 @@
 
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Resolve the repository root from the current working directory (or an
+# explicit override) rather than from this script's own location, so the
+# offline test harness can run the checker inside a disposable repository copy
+# and have it read that copy's contracts/will/src/lib.rs and
+# docs/RESOURCE_COSTS.md (issue #393).
+repo_root="${REPO_ROOT:-$PWD}"
 cd "$repo_root"
 
 # Allow tests to substitute the cargo binary (mirrors STELLAR_BIN in
@@ -51,7 +56,7 @@ extract_table() {
 # present before any work happens. Report the missing executable explicitly so
 # contributors can tell an unmet local prerequisite from a repository
 # regression (issue #260).
-if ! command -v cargo >/dev/null 2>&1; then
+if ! command -v "$cargo_bin" >/dev/null 2>&1; then
   echo "ERROR: required executable 'cargo' was not found on PATH." >&2
   echo "       Resource-cost profiling needs Cargo to run:" >&2
   echo "         cargo test -p will --lib profile -- --nocapture" >&2
@@ -91,6 +96,9 @@ if [ "$generated_table" != "$committed_table" ]; then
   printf '%s\n' "$committed_table" >&2
   echo "--- freshly measured ---" >&2
   printf '%s\n' "$generated_table" >&2
+  echo >&2
+  echo "--- differing lines (committed vs freshly measured) ---" >&2
+  diff <(printf '%s\n' "$committed_table") <(printf '%s\n' "$generated_table") >&2 || true
   exit 1
 fi
 
