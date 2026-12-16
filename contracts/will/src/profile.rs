@@ -74,6 +74,26 @@ const DAY: u64 = 86_400;
 /// realistic will rather than the cheapest or the most expensive one possible.
 const PROFILE_BENEFICIARIES: u32 = 5;
 
+/// The supported inventory of profiled scenarios.
+///
+/// Every row recorded by [`profile`] must appear here exactly once, and every
+/// name here must be recorded exactly once. The inventory assertion in
+/// [`profile`] keeps this list and the recorded rows in lockstep so a renamed
+/// or dropped scenario fails loudly instead of silently shrinking coverage.
+const PROFILE_INVENTORY: &[&str] = &[
+    "create_will",
+    "get_will",
+    "check_in",
+    "trigger_guardian_vote",
+    "claim",
+    "get_will_after_age",
+    "clone_will",
+    "split_will",
+    "merge_wills",
+    "top_up",
+    "claim_retry_after_failed_payout",
+];
+
 // ---------------------------------------------------------------------------
 // Protocol 21/22 resource limits (Soroban SDK v28 budget model).
 //
@@ -179,6 +199,32 @@ impl Report {
             .iter()
             .find(|row| row.name == name)
             .unwrap_or_else(|| panic!("no profiled scenario named `{name}`"))
+    }
+
+    /// Asserts the recorded row names match [`PROFILE_INVENTORY`] exactly:
+    /// no missing scenarios, no unexpected scenarios, and no duplicates.
+    fn assert_inventory(&self) {
+        for name in PROFILE_INVENTORY {
+            let count = self.rows.iter().filter(|row| row.name == *name).count();
+            assert_eq!(
+                count, 1,
+                "scenario `{name}` must be recorded exactly once, found {count}",
+            );
+        }
+        for row in &self.rows {
+            assert!(
+                PROFILE_INVENTORY.contains(&row.name),
+                "recorded scenario `{}` is not in the supported inventory",
+                row.name,
+            );
+        }
+        assert_eq!(
+            self.rows.len(),
+            PROFILE_INVENTORY.len(),
+            "recorded {} rows but inventory lists {} scenarios",
+            self.rows.len(),
+            PROFILE_INVENTORY.len(),
+        );
     }
 
     /// Asserts every recorded row fits within the Protocol 21/22 limits.
@@ -412,7 +458,64 @@ fn profile() {
         report.record(&f.env, "get_will_after_age");
     }
 
+    // clone_will
+    {
+        let f = fixture();
+        let guardians = vec![&f.env, Address::generate(&f.env), Address::generate(&f.env)];
+        let (will_id, _) = f.create(&guardians);
+        let _ = f.client.clone_will(&will_id, &f.owner);
+        report.record(&f.env, "clone_will");
+    }
+
+    // split_will
+    {
+        let f = fixture();
+        let guardians = vec![&f.env, Address::generate(&f.env), Address::generate(&f.env)];
+        let (will_id, _) = f.create(&guardians);
+        let _ = f.client.split_will(&will_id, &f.owner, &5_000);
+        report.record(&f.env, "split_will");
+    }
+
+    // merge_wills
+    {
+        let f = fixture();
+        let guardians = vec![&f.env, Address::generate(&f.env), Address::generate(&f.env)];
+        let (will_id, _) = f.create(&guardians);
+        let (other_id, _) = f.create(&guardians);
+        let _ = f.client.merge_wills(&will_id, &other_id, &f.owner);
+        report.record(&f.env, "merge_wills");
+    }
+
+    // top_up
+    {
+        let f = fixture();
+        let guardians = vec![&f.env, Address::generate(&f.env), Address::generate(&f.env)];
+        let (will_id, _) = f.create(&guardians);
+        let tokens: Vec<(Address, i128)> =
+            soroban_sdk::vec![&f.env, (f.token.clone(), 500_000_i128)];
+        f.client.top_up(&will_id, &f.owner, &tokens);
+        report.record(&f.env, "top_up");
+    }
+
+    // claim_retry_after_failed_payout
+    {
+        let f = fixture();
+        let guardians = vec![&f.env, Address::generate(&f.env), Address::generate(&f.env)];
+        let (will_id, list) = f.create(&guardians);
+        f.advance(91 * DAY);
+        let beneficiary = list.get(0).unwrap().address.clone();
+        // First claim attempt: the beneficiary has no trustline for the token,
+        // so the payout fails and the will stays claimable.
+        let _ = f.client.try_claim(&will_id, &beneficiary);
+        // Retry the claim now that the beneficiary can receive the token.
+        let sac = StellarAssetClient::new(&f.env, &f.token);
+        sac.mint(&beneficiary, &1_000_000_i128);
+        f.client.claim(&will_id, &beneficiary);
+        report.record(&f.env, "claim_retry_after_failed_payout");
+    }
+
     report.print();
+    report.assert_inventory();
     report.assert_within_limits();
 }
 

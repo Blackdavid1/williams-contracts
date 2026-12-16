@@ -47,6 +47,59 @@ extract_table() {
   awk '/^\| entry point \|/{flag=1} flag && /^\|/{print} flag && !/^\|/{flag=0}'
 }
 
+# The profile must record one row per supported operation family. The
+# inventory is asserted here so a missing or duplicated row name (e.g. a
+# scenario that silently stopped reaching its intended call) fails the check
+# instead of producing a table that merely happens to match.
+expected_rows=(
+  "create_will"
+  "get_will"
+  "check_in"
+  "trigger_guardian_vote"
+  "claim"
+  "get_will_after_age"
+  "clone_will"
+  "split_will"
+  "merge_wills"
+  "top_up"
+  "retry_failed_payout"
+)
+
+check_inventory() {
+  local table="$1"
+  local label="$2"
+  local names
+  names="$(printf '%s\n' "$table" | awk -F'|' 'NR>2 {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); if ($2 != "") print $2}')"
+
+  local missing=() duplicated=()
+  local row
+  for row in "${expected_rows[@]}"; do
+    if ! printf '%s\n' "$names" | grep -qxF "$row"; then
+      missing+=("$row")
+    fi
+  done
+
+  while IFS= read -r row; do
+    [ -z "$row" ] && continue
+    if [ "$(printf '%s\n' "$names" | grep -cxF "$row")" -gt 1 ]; then
+      duplicated+=("$row")
+    fi
+  done <<< "$(printf '%s\n' "$names" | sort -u)"
+
+  if [ "${#missing[@]}" -gt 0 ] || [ "${#duplicated[@]}" -gt 0 ]; then
+    echo "ERROR: the ${label} profile table does not match the supported operation inventory." >&2
+    if [ "${#missing[@]}" -gt 0 ]; then
+      echo "       Missing rows: ${missing[*]}" >&2
+    fi
+    if [ "${#duplicated[@]}" -gt 0 ]; then
+      echo "       Duplicated rows: ${duplicated[*]}" >&2
+    fi
+    echo "       Expected rows: ${expected_rows[*]}" >&2
+    return 1
+  fi
+  return 0
+}
+
 # Preflight: the profile is produced by a Cargo test run, so Cargo must be
 # present before any work happens. Report the missing executable explicitly so
 # contributors can tell an unmet local prerequisite from a repository
@@ -81,6 +134,9 @@ if [ -z "$generated_table" ]; then
   printf '%s\n' "$profile_output" >&2
   exit 1
 fi
+
+check_inventory "$generated_table" "freshly measured" || exit 1
+check_inventory "$committed_table" "committed" || exit 1
 
 if [ "$generated_table" != "$committed_table" ]; then
   echo "Resource costs have drifted from docs/RESOURCE_COSTS.md." >&2

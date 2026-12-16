@@ -35,6 +35,15 @@ total ledger footprint is `read_entries + write_entries`.
 
 Measured with 5 beneficiaries and 2 guardians.
 
+This table is the **representative native baseline**: one deterministic fixture
+per implemented operation family, registered natively (no Wasm instantiation or
+execution cost) and recorded immediately after the target invocation so that
+setup and assertion queries do not replace its measurements. It is a
+per-operation regression baseline, not a claim about maximum supported
+configurations. Maximum-envelope and compiled-WASM measurements are reported
+separately — see [Hashed beneficiary cap](#hashed-beneficiary-cap) and
+[`docs/adr/0002-total-locked-by-token-scalability.md`](adr/0002-total-locked-by-token-scalability.md).
+
 | entry point | instructions | read entries | write entries | read bytes | write bytes | rent ledger-bytes | fee (stroops) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | create_will | 883996 | 18 | 14 | 92 | 4336 | 144733774455 | 1398261322 |
@@ -55,8 +64,20 @@ Measured with 5 beneficiaries and 2 guardians.
 | get_wills_by_beneficiary (1 will) | 115533 | 3 | 0 | 0 | 0 | 0 | 81 |
 | check_in (rent due) | 419343 | 8 | 4 | 0 | 2568 | 2184704000 | 23295424 |
 | cancel_will (rent due) | 972845 | 16 | 14 | 0 | 4072 | 1568051200 | 17406470 |
+| clone_will | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| split_will | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| merge_wills | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| top_up (failed payout retry) | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+> **Pending measurement.** The `clone_will`, `split_will`, `merge_wills` and
+> `top_up (failed payout retry)` rows are placeholders for the newly added
+> representative fixtures. Their figures must be filled in from a repaired
+> native profile run via `scripts/check_resource_costs.sh`; no resource numbers
+> are invented here. The profile's inventory assertion fails if a recorded
+> scenario name is missing from this table or duplicated.
 
 ### Why two rows for some calls
+======
 
 Most rows run against entries written moments earlier, whose remaining lifetime
 still exceeds the 30-day extension threshold. `extend_ttl` is a no-op there, so

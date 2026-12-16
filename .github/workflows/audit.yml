@@ -167,8 +167,27 @@ jobs:
       # the single source of truth for pass/fail. The justfile `audit` recipe
       # mirrors this exact command (same config, no `--deny warnings`), while
       # `just audit-strict` is the optional stricter local mode.
-      - name: Run cargo audit
+      - name: Run cargo audit (production contract dependencies)
         run: cargo audit --config audit.toml
+
+      # Independent fuzz-tool graph (issue #300): `fuzz/` is excluded from the
+      # root workspace (Cargo.toml `exclude = ["fuzz"]`) and resolves its own
+      # dependency graph (libfuzzer-sys, arbitrary, ...). Scan that graph
+      # explicitly so host fuzz-tool advisories are not silently dropped.
+      #
+      # Lockfile policy: the fuzz lockfile is tracked at `fuzz/Cargo.lock` and
+      # scanned directly via `--file`, so the scan reflects the committed
+      # resolution rather than whatever a fresh resolve would produce.
+      #
+      # Scope: findings here are FUZZ-TOOL findings, not deployable contract
+      # dependencies. The same advisory triage rules from audit.toml apply;
+      # any fuzz-only exception must be added to a dedicated config file
+      # (fuzz/audit.toml) rather than relaxing the root audit.toml.
+      - name: Run cargo audit (fuzz-tool dependencies)
+        run: |
+          echo "::group::cargo audit — fuzz-tool scope (fuzz/Cargo.lock)"
+          cargo audit --config audit.toml --file fuzz/Cargo.lock
+          echo "::endgroup::"
 
   deny:
     runs-on: ubuntu-latest
@@ -189,5 +208,16 @@ jobs:
       - name: Install cargo-deny
         run: cargo install --locked cargo-deny
 
-      - name: Run cargo deny check
+      - name: Run cargo deny check (production contract dependencies)
         run: cargo deny check
+
+      # Independent fuzz-tool graph (issue #300): enforce the same license/ban
+      # policy against the separately resolved fuzz workspace. Output is
+      # labelled as fuzz-tool scope so it is never confused with deployable
+      # contract dependencies. If the fuzz graph ever needs different policy,
+      # add a dedicated fuzz/deny.toml instead of relaxing the root deny.toml.
+      - name: Run cargo deny check (fuzz-tool dependencies)
+        run: |
+          echo "::group::cargo deny check — fuzz-tool scope (fuzz/Cargo.toml)"
+          cargo deny --manifest-path fuzz/Cargo.toml check
+          echo "::endgroup::"

@@ -25,6 +25,12 @@ fuzz/artifacts/
 *.profraw
 *.profdata
 
+# Mutation-test generated reports (see .cargo-mutants.toml `output = "mutants.out"`)
+# Narrow rule: only the configured generated report directory is ignored so
+# hand-maintained mutation baselines remain trackable.
+mutants.out/
+**/mutants.out/
+
 # Proptest regression inputs are intentionally tracked for deterministic replay
 # (see docs/FUZZING.md). Only ignore non-text transient proptest output.
 proptest-regressions/**/*.tmp
