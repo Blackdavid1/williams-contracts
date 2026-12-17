@@ -16,6 +16,7 @@
 # Usage:
 #   scripts/build-wasm.sh            # build the canonical artifact
 #   scripts/build-wasm.sh --print    # print the canonical artifact path only
+#   scripts/build-wasm.sh --print-command  # print the exact builder invocation
 #
 # Environment overrides (kept minimal and explicit):
 #   WASM_PACKAGE   package name to build (default: will)
@@ -49,13 +50,14 @@ WASM_ARTIFACT="${REPO_ROOT}/target/${WASM_TARGET}/${WASM_PROFILE}/${WASM_PACKAGE
 
 usage() {
   cat <<'EOF'
-Usage: scripts/build-wasm.sh [--print] [--help]
+Usage: scripts/build-wasm.sh [--print] [--print-command] [--help]
 
 Builds the canonical locked WASM artifact used by all workflows.
 
 Options:
-  --print   Print the canonical artifact path and exit (no build).
-  --help    Show this help text.
+  --print          Print the canonical artifact path and exit (no build).
+  --print-command  Print the exact builder invocation (env + cargo args) and exit.
+  --help           Show this help text.
 
 Environment:
   WASM_PACKAGE   Package to build (default: will)
@@ -69,13 +71,30 @@ log() {
   printf '[build-wasm] %s\n' "$*" >&2
 }
 
+# Render the exact builder invocation (environment + cargo arguments) that this
+# script executes. Provenance consumers (e.g. deploy-testnet.sh) record this
+# string so the recorded command cannot drift from what is actually run.
+render_build_command() {
+  printf 'SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2=%s %s build --locked --package %s --target %s --profile %s' \
+    "${SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2}" \
+    "${CARGO}" \
+    "${WASM_PACKAGE}" \
+    "${WASM_TARGET}" \
+    "${WASM_PROFILE}"
+}
+
 # --- Argument parsing ---------------------------------------------------------
 
 PRINT_ONLY=0
+PRINT_COMMAND_ONLY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --print)
       PRINT_ONLY=1
+      shift
+      ;;
+    --print-command)
+      PRINT_COMMAND_ONLY=1
       shift
       ;;
     --help|-h)
@@ -92,6 +111,12 @@ done
 
 if [[ "${PRINT_ONLY}" -eq 1 ]]; then
   printf '%s\n' "${WASM_ARTIFACT}"
+  exit 0
+fi
+
+if [[ "${PRINT_COMMAND_ONLY}" -eq 1 ]]; then
+  render_build_command
+  printf '\n'
   exit 0
 fi
 

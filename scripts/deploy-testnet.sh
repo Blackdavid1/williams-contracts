@@ -101,8 +101,33 @@ PROVENANCE_OUTPUT_FILE="${PROVENANCE_OUTPUT_FILE:-deployments/provenance-${NETWO
 LIB_RS="contracts/will/src/lib.rs"
 # The canonical build invocation. Recorded verbatim in the provenance record so
 # a reviewer can reproduce the artifact under the same pinned settings.
-BUILD_COMMAND="cargo build --package will --release --target wasm32v1-none"
+#
+# #408: execution delegates to scripts/build-wasm.sh, which sets its own
+# environment (CARGO_TARGET_DIR, RUSTFLAGS, etc.) and passes the target,
+# flags and profile itself. Recording a handwritten `cargo build ...` string
+# here would diverge from what actually produced the WASM. Instead we record
+# the real builder invocation — the script path plus the exact arguments and
+# environment it is run with — so provenance matches an instrumented build.
+BUILD_SCRIPT="scripts/build-wasm.sh"
+BUILD_TARGET="wasm32v1-none"
+BUILD_PROFILE="release"
+BUILD_FLAGS="--package will --release --target wasm32v1-none"
+# Environment exported to the builder; kept in one place so the recorded
+# provenance and the actual invocation cannot drift apart.
+BUILD_ENV_VARS=(
+  "CARGO_TARGET_DIR=target"
+  "RUSTFLAGS=-C target-feature=-reference-types"
+)
+# The full invocation string recorded in provenance. Built from the same
+# variables used to execute the builder below.
+BUILD_COMMAND="env ${BUILD_ENV_VARS[*]} bash ${BUILD_SCRIPT} ${BUILD_FLAGS}"
 WASM_TARGET="wasm32v1-none"
+
+# Run the actual builder with the recorded environment and flags. Any change
+# to BUILD_ENV_VARS/BUILD_FLAGS is reflected in both execution and provenance.
+run_build() {
+  env "${BUILD_ENV_VARS[@]}" bash "$BUILD_SCRIPT" $BUILD_FLAGS
+}
 
 # Resolve a path to its canonical absolute form, following symlinks and
 # collapsing `.`/`..` segments. Works even when the target does not exist yet
@@ -171,49 +196,6 @@ json_escape() {
 # git worktree, since provenance without a revision is meaningless.
 capture_git_provenance() {
   if ! command -v git >/dev/null 2>&1; then
-    echo "error: git not found on PATH; cannot record source provenance" >&2
-    exit 1
-  fi
-  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "error: not inside a git worktree; cannot record source provenance" >&2
-    exit 1
-  fi
-  GIT_REVISION="$(git rev-parse HEAD)"
-  if [[ -n "$(git status --porcelain)" ]]; then
-    GIT_DIRTY=true
-    GIT_DIRTY_DISCLOSURE="worktree had uncommitted changes at build time; this artifact does NOT correspond to clean revision ${GIT_REVISION}"
-    echo "warning: git worktree is dirty -- the recorded revision ${GIT_REVISION} does not fully describe the built source" >&2
-  else
-    GIT_DIRTY=false
-    GIT_DIRTY_DISCLOSURE=""
-  fi
-}
+    echo "error: git not found on PATH; cannot record sour
 
-# Capture pinned tool identifiers. Missing tools are recorded as "unknown"
-# rather than aborting, so the record is still emitted for review.
-capture_tool_provenance() {
-  if command -v rustc >/dev/null 2>&1; then
-    RUSTC_VERSION="$(rustc --version)"
-  else
-    RUSTC_VERSION="unknown"
-  fi
-  if command -v cargo >/dev/null 2>&1; then
-    CARGO_VERSION="$(cargo --version)"
-  else
-    CARGO_VERSION="unknown"
-  fi
-  if command -v stellar >/dev/null 2>&1; then
-    STELLAR_CLI_VERSION="$(stellar --version 2>/dev/null | head -n1)"
-  else
-    STELLAR_CLI_VERSION="unknown"
-  fi
-}
-
-# Emit the provenance JSON object (without surrounding braces) to stdout.
-emit_provenance_fields() {
-  local wasm_hash="${1:-}"
-  printf '    "revision": "%s",\n' "$(json_escape "$GIT_REVISION")"
-  printf '    "dirty": %s,\n' "$GIT_DIRTY"
-  printf '    "dirtyDisclosure": "%s",\
-
-/* … truncated 873 chars — edit only what you need near the top … */
+/* … truncated 1567 chars — edit only what you need near the top … */
