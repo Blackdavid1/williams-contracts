@@ -104,6 +104,43 @@ LIB_RS="contracts/will/src/lib.rs"
 BUILD_COMMAND="cargo build --package will --release --target wasm32v1-none"
 WASM_TARGET="wasm32v1-none"
 
+# Resolve a path to its canonical absolute form, following symlinks and
+# collapsing `.`/`..` segments. Works even when the target does not exist yet
+# by canonicalizing the deepest existing ancestor and re-appending the rest.
+canonicalize_path() {
+  local p="$1"
+  local dir base
+  if [[ -e "$p" || -L "$p" ]]; then
+    if command -v realpath >/dev/null 2>&1; then
+      realpath -m -- "$p" 2>/dev/null && return 0
+    fi
+    if command -v readlink >/dev/null 2>&1; then
+      readlink -f -- "$p" 2>/dev/null && return 0
+    fi
+  fi
+  # Fallback: canonicalize the parent directory and append the basename.
+  dir="$(dirname -- "$p")"
+  base="$(basename -- "$p")"
+  if [[ -d "$dir" ]]; then
+    dir="$(cd -- "$dir" && pwd -P)"
+  fi
+  printf '%s/%s' "$dir" "$base"
+}
+
+# Guard (#407): a non-testnet run must never overwrite the protected testnet
+# deployment record, regardless of how OUTPUT_FILE is spelled (absolute path,
+# dotted segments, or a symlink alias). Compare canonical destinations before
+# any network action is taken.
+PROTECTED_TESTNET_FILE="deployments/testnet.json"
+if [[ "$NETWORK" != "testnet" ]]; then
+  CANONICAL_OUTPUT="$(canonicalize_path "$OUTPUT_FILE")"
+  CANONICAL_PROTECTED="$(canonicalize_path "$PROTECTED_TESTNET_FILE")"
+  if [[ "$CANONICAL_OUTPUT" == "$CANONICAL_PROTECTED" ]]; then
+    echo "error: OUTPUT_FILE '$OUTPUT_FILE' resolves to the protected testnet artifact '$PROTECTED_TESTNET_FILE'; refusing to overwrite it from a '$NETWORK' run" >&2
+    exit 1
+  fi
+fi
+
 # --emit-provenance-only: write just the provenance record (no build, no
 # deploy) so tests can generate it in clean/dirty temporary git trees.
 EMIT_PROVENANCE_ONLY=0
@@ -177,26 +214,6 @@ emit_provenance_fields() {
   local wasm_hash="${1:-}"
   printf '    "revision": "%s",\n' "$(json_escape "$GIT_REVISION")"
   printf '    "dirty": %s,\n' "$GIT_DIRTY"
-  printf '    "dirtyDisclosure": "%s",\n' "$(json_escape "$GIT_DIRTY_DISCLOSURE")"
-  printf '    "rustcVersion": "%s",\n' "$(json_escape "$RUSTC_VERSION")"
-  printf '    "cargoVersion": "%s",\n' "$(json_escape "$CARGO_VERSION")"
-  printf '    "stellarCliVersion": "%s",\n' "$(json_escape "$STELLAR_CLI_VERSION")"
-  printf '    "wasmTarget": "%s",\n' "$(json_escape "$WASM_TARGET")"
-  printf '    "buildCommand": "%s",\n' "$(json_escape "$BUILD_COMMAND")"
-  printf '    "wasmHash": "%s"\n' "$(json_escape "$wasm_hash")"
-}
+  printf '    "dirtyDisclosure": "%s",\
 
-if [[ "$EMIT_PROVENANCE_ONLY" == "1" ]]; then
-  capture_git_provenance
-  capture_tool_provenance
-  mkdir -p "$(dirname "$PROVENANCE_OUTPUT_FILE")"
-  {
-    printf '{\n'
-    printf '  "provenance": {\n'
-    emit_provenance_fields "${WASM_HASH:-}"
-    printf '  }\n'
-    printf '}\n'
-  } > "$PROVENANCE_OUTPUT_FILE"
-  echo "wrote provenance-only record to $PROVENANCE_OUTPUT_FILE"
-  exit 0
-fi
+/* … truncated 873 chars — edit only what you need near the top … */
