@@ -605,3 +605,6 @@ This repo participates in the **Stellar Wave Program** on [Drips](https://drips.
 
 <!-- handsoff-issue-190 -->
 - #190: Define an allocation-preserving policy for merges with different token portfolios
+
+<!-- handsoff-issue-424 -->
+- #424: Expose a bounded status-only batch read
