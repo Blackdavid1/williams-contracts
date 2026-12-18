@@ -23,11 +23,21 @@ NAME_RE='(now|timestamp|period|duration|deadline|expiry|expires|start|end|SECOND
 PATTERN="${NAME_RE}[[:space:]]*[+*-][[:space:]]*[A-Za-z0-9_(]"
 
 status=0
+readable_targets=0
+missing_targets=()
 
 for target in "${TARGETS[@]}"; do
   if [ ! -e "$target" ]; then
+    missing_targets+=("$target")
     continue
   fi
+
+  if [ ! -r "$target" ]; then
+    missing_targets+=("$target")
+    continue
+  fi
+
+  readable_targets=$((readable_targets + 1))
 
   # Collect offending lines, skipping comments and checked_* method calls.
   matches="$(grep -rnE "$PATTERN" "$target" --include='*.rs' 2>/dev/null \
@@ -42,6 +52,17 @@ for target in "${TARGETS[@]}"; do
     status=1
   fi
 done
+
+if [ "${#missing_targets[@]}" -gt 0 ]; then
+  for missing in "${missing_targets[@]}"; do
+    echo "error: target path is missing or unreadable: $missing" >&2
+  done
+fi
+
+if [ "$readable_targets" -eq 0 ]; then
+  echo "error: no readable targets to scan; pass at least one existing, readable path" >&2
+  exit 1
+fi
 
 if [ "$status" -eq 0 ]; then
   echo "ok: no unchecked timestamp/period arithmetic found"
