@@ -192,6 +192,12 @@ if [[ "${PRINT_ONLY}" -eq 1 ]]; then
   exit 0
 fi
 
+if [[ "${PRINT_COMMAND_ONLY}" -eq 1 ]]; then
+  render_build_command
+  printf '\n'
+  exit 0
+fi
+
 # --- Build --------------------------------------------------------------------
 
 cd "${REPO_ROOT}"

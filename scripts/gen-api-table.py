@@ -2,9 +2,11 @@
 """Generate (or --check) the README "Contract Functions" table from the
 public entry points declared in contracts/will/src/lib.rs (issue #235)."""
 import re, sys
+from pathlib import Path
 
-LIB = "contracts/will/src/lib.rs"
-README = "README.md"
+ROOT = Path(__file__).resolve().parent.parent
+LIB = ROOT / "contracts/will/src/lib.rs"
+README = ROOT / "README.md"
 BEGIN, END = "<!-- api-table:begin -->", "<!-- api-table:end -->"
 USAGE = "usage: gen-api-table.py [--check]"
 
@@ -65,7 +67,7 @@ def signatures(src):
 
 def table():
     rows = ["| Function | Parameters | Returns |", "|---|---|---|"]
-    for name, params, ret in signatures(open(LIB).read()):
+    for name, params, ret in signatures(LIB.read_text()):
         p = ", ".join(f"`{x}`" for x in params) or "—"
         r = f"`{' '.join(ret.split())}`" if ret else "—"
         rows.append(f"| `{name}` | {p} | {r} |")
@@ -96,4 +98,4 @@ if check:
     if new != readme:
         sys.exit("README function table is stale; run scripts/gen-api-table.py")
 else:
-    open(README, "w").write(new)
+    README.write_text(new)
