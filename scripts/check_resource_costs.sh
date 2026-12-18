@@ -126,6 +126,9 @@ if [ -z "$generated_table" ]; then
   exit 1
 fi
 
+check_inventory "$generated_table" "freshly measured" || exit 1
+check_inventory "$committed_table" "committed" || exit 1
+
 if [ "$generated_table" != "$committed_table" ]; then
   echo "Resource costs have drifted from docs/RESOURCE_COSTS.md." >&2
   echo "Re-run 'cargo test -p will --lib profile -- --nocapture' and update" >&2

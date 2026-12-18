@@ -5,6 +5,13 @@
 [graph]
 # Only check the crates we actually build/link, not dev-only or fuzz tooling.
 all-features = false
+# NOTE: The fuzz crate is excluded from the root workspace (see Cargo.toml
+# `exclude = ["fuzz"]`) and resolves its own dependency graph (libfuzzer-sys,
+# arbitrary, etc.). That host-only fuzz-tool graph is scanned separately by
+# `cargo deny --manifest-path fuzz/Cargo.toml check` (see .github/workflows/audit.yml)
+# so fuzz-tool findings are reported distinctly from deployable contract
+# dependencies. Any bans/licenses/advisories exceptions for fuzz tooling must be
+# scoped to the fuzz graph only and must not relax this root policy.
 
 [advisories]
 # Current cargo-deny always denies vulnerabilities; no `vulnerability` field.

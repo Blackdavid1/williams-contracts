@@ -106,6 +106,33 @@ jobs:
         # skipping here.
         run: bash scripts/check_resource_costs.sh
 
+  release-arithmetic:
+    name: Release-Profile Arithmetic Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Record effective release profile settings
+        # Root [profile.release] sets overflow-checks = true, debug-assertions = false
+        # and panic = "abort". cargo test --release requires unwinding, so the panic
+        # policy is overridden to "unwind" for this job only; overflow checks stay
+        # enabled and debug assertions stay disabled, matching production arithmetic.
+        run: |
+          echo "Effective release-profile settings for this job:"
+          echo "  overflow-checks = true (shared with production)"
+          echo "  debug-assertions = false (shared with production)"
+          echo "  panic = unwind (test-compatible override; production uses abort)"
+          cargo test --release --no-run -p will --config 'profile.release.panic="unwind"' -v 2>&1 | grep -E 'overflow-checks|debug-assertions|panic' || true
+      - name: Run focused release-mode arithmetic and lifecycle tests
+        # Executed runtime validation under optimized settings (not a build-only check).
+        run: |
+          cargo test --release -p will --config 'profile.release.panic="unwind"' distribute_overflow_safety_test
+          cargo test --release -p will --config 'profile.release.panic="unwind"' arithmetic
+          cargo test --release -p will --config 'profile.release.panic="unwind"' migration
+
   build-wasm:
     name: Build & Verify WASM Size
     runs-on: ubuntu-latest
