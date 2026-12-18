@@ -19,7 +19,12 @@
 
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Resolve the repository root from the current working directory (or an
+# explicit override) rather than from this script's own location, so the
+# offline test harness can run the checker inside a disposable repository copy
+# and have it read that copy's contracts/will/src/lib.rs and
+# docs/RESOURCE_COSTS.md (issue #393).
+repo_root="${REPO_ROOT:-$PWD}"
 cd "$repo_root"
 
 # Allow tests to substitute the cargo binary (mirrors STELLAR_BIN in
@@ -44,17 +49,56 @@ if ! grep -qE '^[[:space:]]*mod profile;' contracts/will/src/lib.rs; then
 fi
 
 extract_table() {
-  awk '/^\| entry point \|/{flag=1} flag && /^\|/{print} flag && !/^\|/{flag=0}'
+  awk '
+    /^\| entry point \|/ {
+      if (found) {
+        printf "ERROR: found a duplicate \"| entry point |\" profile table header.\n" > "/dev/stderr"
+        failed = 1
+        exit 1
+      }
+      found = 1
+      in_table = 1
+      print
+      next
+    }
+    in_table && /^\|/ {
+      rows++
+      print
+      next
+    }
+    in_table {
+      in_table = 0
+    }
+    END {
+      if (failed) exit 1
+      if (!found) {
+        printf "ERROR: no \"| entry point |\" profile table header was found.\n" > "/dev/stderr"
+        exit 1
+      }
+      if (rows == 0) {
+        printf "ERROR: profile table header found but no measured rows followed it.\n" > "/dev/stderr"
+        exit 1
+      }
+    }
+  '
 }
 
-# Preflight: the profile is produced by a Cargo test run, so Cargo must be
-# present before any work happens. Report the missing executable explicitly so
-# contributors can tell an unmet local prerequisite from a repository
-# regression (issue #260).
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "ERROR: required executable 'cargo' was not found on PATH." >&2
+# Preflight: the profile is produced by a Cargo test run, so the configured
+# Cargo executable must be present before any work happens. Report the missing
+# executable explicitly so contributors can tell an unmet local prerequisite
+# from a repository regression (issue #260, #397).
+if [[ "$cargo_bin" == */* ]]; then
+  if [ ! -x "$cargo_bin" ]; then
+    echo "ERROR: configured executable '${cargo_bin}' is not an executable file." >&2
+    echo "       Resource-cost profiling needs Cargo to run:" >&2
+    echo "         ${cargo_bin} test -p will --lib profile -- --nocapture" >&2
+    echo "       Install a Rust toolchain (https://rustup.rs) and re-run this script." >&2
+    exit 127
+  fi
+elif ! command -v "$cargo_bin" >/dev/null 2>&1; then
+  echo "ERROR: required executable '${cargo_bin}' was not found on PATH." >&2
   echo "       Resource-cost profiling needs Cargo to run:" >&2
-  echo "         cargo test -p will --lib profile -- --nocapture" >&2
+  echo "         ${cargo_bin} test -p will --lib profile -- --nocapture" >&2
   echo "       Install a Rust toolchain (https://rustup.rs) and re-run this script." >&2
   exit 127
 fi
@@ -82,6 +126,9 @@ if [ -z "$generated_table" ]; then
   exit 1
 fi
 
+check_inventory "$generated_table" "freshly measured" || exit 1
+check_inventory "$committed_table" "committed" || exit 1
+
 if [ "$generated_table" != "$committed_table" ]; then
   echo "Resource costs have drifted from docs/RESOURCE_COSTS.md." >&2
   echo "Re-run 'cargo test -p will --lib profile -- --nocapture' and update" >&2
@@ -91,6 +138,9 @@ if [ "$generated_table" != "$committed_table" ]; then
   printf '%s\n' "$committed_table" >&2
   echo "--- freshly measured ---" >&2
   printf '%s\n' "$generated_table" >&2
+  echo >&2
+  echo "--- differing lines (committed vs freshly measured) ---" >&2
+  diff <(printf '%s\n' "$committed_table") <(printf '%s\n' "$generated_table") >&2 || true
   exit 1
 fi
 

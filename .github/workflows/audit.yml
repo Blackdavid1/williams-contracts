@@ -1,3 +1,141 @@
+name: Fuzz
+
+# Scheduled coverage-guided fuzzing (issue #233).
+#
+# docs/FUZZING.md promises that cargo-fuzz runs on demand *and* on a nightly
+# schedule. This workflow is that schedule: it installs a nightly toolchain
+# plus cargo-fuzz and runs a bounded libFuzzer campaign against the targets
+# listed below. It is intentionally separate from the stable PR jobs in
+# test.yml / audit.yml / scripts-check.yml so a fuzz failure never blocks a
+# normal pull request.
+#
+# Bounds:
+#   * FUZZ_SECONDS caps each target's campaign (-max_total_time).
+#   * FUZZ_TARGETS is an explicit allow-list; only add a target here once its
+#     build issues are resolved (see ISSUE-069 / #232 for the shared feature
+#     compile check).
+#
+# Crash inputs are written to fuzz/artifacts/<target>/ and uploaded as a
+# workflow artifact. Review them for sensitive data before sharing: they are
+# raw fuzzer inputs and may embed values from the corpus.
+
+on:
+  schedule:
+    # Nightly, offset from the audit schedule to avoid contention.
+    - cron: '43 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 'Per-target fuzz time in seconds (-max_total_time)'
+        required: false
+        default: '300'
+      targets:
+        description: 'Space-separated cargo-fuzz target names (blank = default allow-list)'
+        required: false
+        default: ''
+
+env:
+  # Default per-target campaign length for scheduled runs.
+  FUZZ_SECONDS: '300'
+  # Explicit allow-list of targets whose build issues are resolved.
+  # Keep this in sync with the target list in docs/FUZZING.md.
+  FUZZ_TARGETS: ''
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+
+      - name: Resolve campaign parameters
+        id: params
+        run: |
+          seconds="${{ github.event.inputs.seconds }}"
+          targets="${{ github.event.inputs.targets }}"
+          if [ -z "$seconds" ]; then seconds="$FUZZ_SECONDS"; fi
+          if [ -z "$targets" ]; then targets="$FUZZ_TARGETS"; fi
+          if [ -z "$targets" ]; then
+            echo "::error::No fuzz targets configured; set FUZZ_TARGETS or pass the targets input."
+            exit 1
+          fi
+          echo "seconds=$seconds" >> "$GITHUB_OUTPUT"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "Running targets: $targets for ${seconds}s each"
+
+      # Record enough metadata to replay a fuzz finding (issue #381): tool
+      # versions, resolved targets, commit SHA and the replay command are
+      # written to a synthetic artifact alongside any crash inputs.
+      - name: Record replay metadata
+        run: |
+          mkdir -p fuzz/artifacts
+          metadata="fuzz/artifacts/replay-metadata.txt"
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "rustc: $(rustc --version)"
+            echo "cargo: $(cargo --version)"
+            echo "cargo-fuzz: $(cargo fuzz --version)"
+            echo "targets: ${{ steps.params.outputs.targets }}"
+            echo "max_total_time: ${{ steps.params.outputs.seconds }}"
+            echo "replay:"
+            for target in ${{ steps.params.outputs.targets }}; do
+              echo "  cargo +nightly fuzz run $target fuzz/artifacts/$target/<crash-file>"
+            done
+          } > "$metadata"
+          cat "$metadata"
+
+      - name: Run bounded fuzz campaign
+        id: fuzz
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          status=0
+          for target in ${{ steps.params.outputs.targets }}; do
+            echo "::group::fuzz $target"
+            if ! cargo fuzz run "$target" -- \
+                -max_total_time="${{ steps.params.outputs.seconds }}" \
+                -print_final_stats=1; then
+              echo "::error::Fuzz target '$target' reported a failure; see fuzz/artifacts/$target/"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+      - name: Upload crash inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ github.run_id }}
+          path: |
+            fuzz/artifacts/
+            fuzz/artifacts/replay-metadata.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Fail if a campaign reported a crash
+        if: steps.fuzz.outcome == 'failure'
+        run: |
+          echo "::error::One or more fuzz targets failed. Download the fuzz-artifacts artifact and replay with:"
+          echo "  cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>"
+          echo "Tool versions, commit SHA and per-target replay commands are recorded in fuzz/artifacts/replay-metadata.txt."
+          echo "Review crash inputs for sensitive data before sharing them."
+          exit 1
+
 name: Security Audit
 
 # Runs cargo-audit against the advisory allow-list in audit.toml on every
@@ -53,8 +191,27 @@ jobs:
       # the single source of truth for pass/fail. The justfile `audit` recipe
       # mirrors this exact command (same config, no `--deny warnings`), while
       # `just audit-strict` is the optional stricter local mode.
-      - name: Run cargo audit
+      - name: Run cargo audit (production contract dependencies)
         run: cargo audit --config audit.toml
+
+      # Independent fuzz-tool graph (issue #300): `fuzz/` is excluded from the
+      # root workspace (Cargo.toml `exclude = ["fuzz"]`) and resolves its own
+      # dependency graph (libfuzzer-sys, arbitrary, ...). Scan that graph
+      # explicitly so host fuzz-tool advisories are not silently dropped.
+      #
+      # Lockfile policy: the fuzz lockfile is tracked at `fuzz/Cargo.lock` and
+      # scanned directly via `--file`, so the scan reflects the committed
+      # resolution rather than whatever a fresh resolve would produce.
+      #
+      # Scope: findings here are FUZZ-TOOL findings, not deployable contract
+      # dependencies. The same advisory triage rules from audit.toml apply;
+      # any fuzz-only exception must be added to a dedicated config file
+      # (fuzz/audit.toml) rather than relaxing the root audit.toml.
+      - name: Run cargo audit (fuzz-tool dependencies)
+        run: |
+          echo "::group::cargo audit — fuzz-tool scope (fuzz/Cargo.lock)"
+          cargo audit --config audit.toml --file fuzz/Cargo.lock
+          echo "::endgroup::"
 
   deny:
     runs-on: ubuntu-latest
@@ -75,5 +232,16 @@ jobs:
       - name: Install cargo-deny
         run: cargo install --locked cargo-deny
 
-      - name: Run cargo deny check
+      - name: Run cargo deny check (production contract dependencies)
         run: cargo deny check
+
+      # Independent fuzz-tool graph (issue #300): enforce the same license/ban
+      # policy against the separately resolved fuzz workspace. Output is
+      # labelled as fuzz-tool scope so it is never confused with deployable
+      # contract dependencies. If the fuzz graph ever needs different policy,
+      # add a dedicated fuzz/deny.toml instead of relaxing the root deny.toml.
+      - name: Run cargo deny check (fuzz-tool dependencies)
+        run: |
+          echo "::group::cargo deny check — fuzz-tool scope (fuzz/Cargo.toml)"
+          cargo deny --manifest-path fuzz/Cargo.toml check
+          echo "::endgroup::"
