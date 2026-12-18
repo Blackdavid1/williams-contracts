@@ -85,3 +85,21 @@ fn cancellation_is_rejected_past_the_effective_deadline() {
         .unwrap();
     assert_eq!(err, WillError::GracePeriodExpired.into());
 }
+
+#[test]
+fn delegate_can_relinquish_check_in_role() {
+    let (env, client, owner, _guardian, will_id) = setup();
+    let delegate = Address::generate(&env);
+    client.set_delegate(&will_id, &owner, &delegate);
+
+    client.set_delegate(&will_id, &delegate, &None);
+    assert_eq!(client.get_will(&will_id).delegate, None);
+
+    // A second relinquishment must be rejected since the caller is no longer
+    // the authorized delegate.
+    let err = client
+        .try_set_delegate(&will_id, &delegate, &None)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, WillError::Unauthorized.into());
+}
