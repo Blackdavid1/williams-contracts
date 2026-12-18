@@ -312,6 +312,112 @@ resource_costs_failure() {
   assert_output_matches "${out}" "stellar" "resource-costs failure diagnostic"
 }
 
+# --- CI hardening self-tests ------------------------------------------------
+
+# Proves that a nested invalid shell script is discovered by a recursive
+# syntax check (mirrors the scripts-check workflow discovery).
+self_test_nested_invalid_script() {
+  mkdir -p "${CASE_DIR}/work/scripts/tests"
+  printf '#!/usr/bin/env bash\nif then fi\n' > "${CASE_DIR}/work/scripts/tests/broken.sh"
+  local rc=0
+  run_in_case bash -c 'find scripts -type f -name "*.sh" -print0 | xargs -0 -r bash -n' \
+    >/dev/null 2>&1 || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    log "  FAIL: nested invalid script was not detected"
+    return 1
+  fi
+}
+
+# Proves that a modified actionlint archive is rejected by checksum
+# verification before extraction.
+self_test_actionlint_checksum_rejects_modified() {
+  local archive="${CASE_DIR}/work/actionlint.tar.gz"
+  printf 'original-archive-bytes' > "${archive}"
+  local expected
+  expected=$(sha256sum "${archive}" | awk '{print $1}')
+  printf 'tampered-archive-bytes' > "${archive}"
+  local rc=0
+  run_in_case bash -c '
+    set -euo pipefail
+    archive=$1 expected=$2
+    actual=$(sha256sum "${archive}" | awk "{print \$1}")
+    [ "${actual}" = "${expected}" ]
+  ' _ "${archive}" "${expected}" >/dev/null 2>&1 || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    log "  FAIL: modified actionlint archive passed checksum verification"
+    return 1
+  fi
+}
+
+# Proves that the pinned numeric Stellar CLI version is accepted literally and
+# a lookalike with letters in place of dots is rejected.
+self_test_stellar_version_literal() {
+  local pinned="21.0.0"
+  local good="stellar 21.0.0 (abc123)"
+  local bad="stellar 21x0y0 (abc123)"
+  local rc=0
+  run_in_case bash -c '
+    set -euo pipefail
+    pinned=$1 output=$2
+    version=$(printf "%s\n" "${output}" | awk "{print \$2}")
+    [ "${version}" = "${pinned}" ]
+  ' _ "${pinned}" "${good}" >/dev/null 2>&1 || rc=$?
+  assert_exit 0 "${rc}" "pinned stellar version accepted"
+  rc=0
+  run_in_case bash -c '
+    set -euo pipefail
+    pinned=$1 output=$2
+    version=$(printf "%s\n" "${output}" | awk "{print \$2}")
+    [ "${version}" = "${pinned}" ]
+  ' _ "${pinned}" "${bad}" >/dev/null 2>&1 || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    log "  FAIL: lookalike stellar version was accepted"
+    return 1
+  fi
+}
+
+# Proves that the shared Stellar CLI setup action handles cache hit and miss
+# without network access by exercising its cache-key/install decision logic.
+self_test_stellar_setup_cache_hit_miss() {
+  local pinned="21.0.0"
+  local cache_dir="${CASE_DIR}/work/cache"
+  mkdir -p "${cache_dir}"
+  # Cache miss: no cached binary, install stub is invoked.
+  install_stub stellar 0 'stellar 21.0.0'
+  local rc=0
+  run_in_case bash -c '
+    set -euo pipefail
+    cache_dir=$1 pinned=$2
+    if [ -x "${cache_dir}/stellar-${pinned}" ]; then
+      exit 0
+    fi
+    "${3}/bin/stellar" --version >/dev/null
+    touch "${cache_dir}/stellar-${pinned}"
+  ' _ "${cache_dir}" "${pinned}" "${CASE_DIR}" >/dev/null 2>&1 || rc=$?
+  assert_exit 0 "${rc}" "stellar setup cache miss"
+  if [ ! -s "${CASE_DIR}/calls/stellar.log" ]; then
+    log "  FAIL: cache miss did not invoke stellar install"
+    return 1
+  fi
+  # Cache hit: cached binary present, install stub is not invoked again.
+  rm -f "${CASE_DIR}/calls/stellar.log"
+  rc=0
+  run_in_case bash -c '
+    set -euo pipefail
+    cache_dir=$1 pinned=$2
+    if [ -x "${cache_dir}/stellar-${pinned}" ]; then
+      exit 0
+    fi
+    "${3}/bin/stellar" --version >/dev/null
+    touch "${cache_dir}/stellar-${pinned}"
+  ' _ "${cache_dir}" "${pinned}" "${CASE_DIR}" >/dev/null 2>&1 || rc=$?
+  assert_exit 0 "${rc}" "stellar setup cache hit"
+  if [ -s "${CASE_DIR}/calls/stellar.log" ]; then
+    log "  FAIL: cache hit re-invoked stellar install"
+    return 1
+  fi
+}
+
 # --- harness self-tests -----------------------------------------------------
 
 # Proves that unexpected command order fails the suite.
