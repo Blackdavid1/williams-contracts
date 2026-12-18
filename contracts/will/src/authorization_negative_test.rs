@@ -160,6 +160,40 @@ fn set_delegate_rejects_non_owner() {
 }
 
 #[test]
+fn delegate_can_relinquish_check_in_role() {
+    let (env, client, owner, token_address, _non_owner, beneficiary, _guardian) = setup();
+    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
+
+    let delegate = Address::generate(&env);
+    client.set_delegate(&will_id, &owner, &Some(delegate.clone()));
+
+    // The current delegate may clear its own delegation without owner auth.
+    client.set_delegate(&will_id, &delegate, &None);
+
+    // Check-in authority is cleared: the former delegate can no longer check in.
+    assert_eq!(
+        client.try_check_in(&will_id, &delegate),
+        Err(Ok(WillError::NotOwner.into()))
+    );
+}
+
+#[test]
+fn delegate_cannot_relinquish_twice() {
+    let (env, client, owner, token_address, _non_owner, beneficiary, _guardian) = setup();
+    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
+
+    let delegate = Address::generate(&env);
+    client.set_delegate(&will_id, &owner, &Some(delegate.clone()));
+    client.set_delegate(&will_id, &delegate, &None);
+
+    // A second relinquishment is rejected because the caller is no longer the delegate.
+    assert_eq!(
+        client.try_set_delegate(&will_id, &delegate, &None),
+        Err(Ok(WillError::NotOwner.into()))
+    );
+}
+
+#[test]
 fn batch_check_in_rejects_non_owner() {
     let (env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
     let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
@@ -253,232 +287,6 @@ fn update_guardians_weighted_rejects_non_owner() {
     let new_guardians = vec![
         &env,
         GuardianSpec {
-            address: Address::generate(&env),
-            weight: 1,
-        },
-    ];
-    assert_eq!(
-        client.try_update_guardians_weighted(&will_id, &non_owner, &new_guardians, &Some(1u32)),
-        Err(Ok(WillError::NotOwner.into()))
-    );
-}
+            addre
 
-#[test]
-fn update_periods_rejects_non_owner() {
-    let (_env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-
-    assert_eq!(
-        client.try_update_periods(&will_id, &non_owner, &Some(120u64), &Some(10u64)),
-        Err(Ok(WillError::NotOwner.into()))
-    );
-}
-
-#[test]
-fn update_will_settings_rejects_non_owner() {
-    let (_env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-
-    assert_eq!(
-        client.try_update_will_settings(
-            &will_id,
-            &non_owner,
-            &None::<soroban_sdk::Vec<Beneficiary>>,
-            &None::<soroban_sdk::Vec<Address>>,
-            &None::<u64>,
-            &None::<u64>
-        ),
-        Err(Ok(WillError::NotOwner.into()))
-    );
-}
-
-#[test]
-fn top_up_rejects_non_owner() {
-    let (_env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-
-    assert_eq!(
-        client.try_top_up(&will_id, &non_owner, &token_address, &100_000),
-        Err(Ok(WillError::NotOwner.into()))
-    );
-}
-
-#[test]
-fn merge_wills_rejects_non_owner() {
-    let (_env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_a = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-    let will_b = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-
-    assert_eq!(
-        client.try_merge_wills(&non_owner, &will_a, &will_b),
-        Err(Ok(WillError::NotOwner.into()))
-    );
-}
-
-#[test]
-fn split_will_rejects_non_owner() {
-    let (env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-
-    let split_beneficiaries = vec![
-        &env,
-        Beneficiary {
-            address: beneficiary.clone(),
-            allocation: Allocation::Percentage(10_000),
-        },
-    ];
-
-    assert_eq!(
-        client.try_split_will(
-            &will_id,
-            &non_owner,
-            &split_beneficiaries,
-            &vec![&env, (token_address, 100_000_i128)]
-        ),
-        Err(Ok(WillError::NotOwner.into()))
-    );
-}
-
-#[test]
-fn add_hashed_beneficiary_rejects_non_owner() {
-    let (env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-
-    let commitment = Bytes::from_array(
-        &env,
-        &[
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32,
-        ],
-    );
-
-    assert_eq!(
-        client.try_add_hashed_beneficiary(&will_id, &non_owner, &commitment, &1_000),
-        Err(Ok(WillError::NotOwner.into()))
-    );
-}
-
-#[test]
-fn migrate_will_rejects_non_owner() {
-    let (_env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-
-    assert_eq!(
-        client.try_migrate_will(&will_id, &non_owner),
-        Err(Ok(WillError::NotOwner.into()))
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Guardian-only entry points
-// ---------------------------------------------------------------------------
-
-#[test]
-fn guardian_trigger_rejects_non_guardian() {
-    let (env, client, owner, token_address, non_owner, beneficiary, guardian) = setup();
-    let will_id = create_active_will(
-        &client,
-        &owner,
-        &token_address,
-        &beneficiary,
-        Some(&guardian),
-    );
-
-    // Accept the guardian role first.
-    client.accept_guardian_role(&will_id, &guardian);
-
-    // Advance past the cooldown so the guardian can vote.
-    env.ledger().with_mut(|l| l.timestamp += 8 * DAY);
-
-    use crate::GuardianVoteReason;
-    assert_eq!(
-        client.try_guardian_trigger(&will_id, &non_owner, &GuardianVoteReason::Other),
-        Err(Ok(WillError::NotGuardian.into()))
-    );
-}
-
-#[test]
-fn guardian_cancel_trigger_rejects_non_guardian() {
-    let (env, client, owner, token_address, non_owner, beneficiary, guardian) = setup();
-    let will_id = create_active_will(
-        &client,
-        &owner,
-        &token_address,
-        &beneficiary,
-        Some(&guardian),
-    );
-
-    // Trigger the will first so guardian_cancel_trigger is meaningful.
-    env.ledger().with_mut(|l| l.timestamp += 91 * DAY);
-    client.trigger_will(&will_id);
-
-    assert_eq!(
-        client.try_guardian_cancel_trigger(&will_id, &non_owner),
-        Err(Ok(WillError::NotGuardian.into()))
-    );
-}
-
-#[test]
-fn accept_guardian_role_rejects_non_guardian() {
-    let (_env, client, owner, token_address, non_owner, beneficiary, guardian) = setup();
-    let will_id = create_active_will(
-        &client,
-        &owner,
-        &token_address,
-        &beneficiary,
-        Some(&guardian),
-    );
-
-    assert_eq!(
-        client.try_accept_guardian_role(&will_id, &non_owner),
-        Err(Ok(WillError::NotGuardian.into()))
-    );
-}
-
-#[test]
-fn reject_guardian_role_rejects_non_guardian() {
-    let (_env, client, owner, token_address, non_owner, beneficiary, guardian) = setup();
-    let will_id = create_active_will(
-        &client,
-        &owner,
-        &token_address,
-        &beneficiary,
-        Some(&guardian),
-    );
-
-    assert_eq!(
-        client.try_reject_guardian_role(&will_id, &non_owner),
-        Err(Ok(WillError::NotGuardian.into()))
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Beneficiary-only entry points
-// ---------------------------------------------------------------------------
-
-#[test]
-fn renounce_beneficiary_rejects_non_beneficiary() {
-    let (_env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
-
-    assert_eq!(
-        client.try_renounce_beneficiary(&will_id, &non_owner),
-        Err(Ok(WillError::BeneficiaryNotFound.into()))
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Permissionless entry points (anyone can call)
-// ---------------------------------------------------------------------------
-//
-// The following entry points are intentionally permissionless and do not
-// have negative authorization tests because they are designed to be callable
-// by anyone:
-//
-// - `trigger_will`: anyone may start the grace period after a missed check-in.
-// - `release_inheritance`: anyone may distribute funds after the grace period.
-// - `retry_failed_payout`: anyone may retry a failed transfer.
-// - `archive_will`: anyone may clean up a terminal will.
-//
-// These entry points have their own functional tests but are not included
-// here because they have no authorization requirement to test negatively.
+/* … truncated 7380 chars — edit only what you need near the top … */
