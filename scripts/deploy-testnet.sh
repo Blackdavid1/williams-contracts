@@ -175,17 +175,118 @@ emit_provenance_fields() {
   printf '    "wasmHash": "%s"\n' "$(json_escape "$wasm_hash")"
 }
 
+# Compute SHA-256 hex digest of a file (or stdin if "-" is passed).
+compute_sha256() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{print $1}'
+  else
+    shasum -a 256 "$target" | awk '{print $1}'
+  fi
+}
+
+# Snapshot the current state of OUTPUT_FILE so we can detect out-of-order
+# concurrent writes before committing a new record (#410).
+snapshot_output_file() {
+  local path="$1"
+  if [[ -f "$path" ]]; then
+    compute_sha256 "$path"
+  else
+    printf '<absent>'
+  fi
+}
+
+# Derive a deterministic lock file path in TMPDIR for a given OUTPUT_FILE so
+# concurrent writes to the same network artifact serialize without leaving
+# untracked lock files inside the repository.
+output_lock_path() {
+  local path="$1"
+  local dir base abs_path key
+  dir="$(dirname "$path")"
+  base="$(basename "$path")"
+  mkdir -p "$dir"
+  abs_path="$(cd "$dir" && pwd)/$base"
+  if command -v sha256sum >/dev/null 2>&1; then
+    key="$(printf '%s' "$abs_path" | sha256sum | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    key="$(printf '%s' "$abs_path" | shasum -a 256 | awk '{print $1}')"
+  else
+    key="$(printf '%s' "$abs_path" | cksum | awk '{print $1}')"
+  fi
+  printf '%s/williams-deploy-%s.lock' "${TMPDIR:-/tmp}" "$key"
+}
+
+# Serialize writes to OUTPUT_FILE, detect conflicting concurrent updates, and
+# replace the artifact atomically via a temporary file in the same directory.
+write_output_file_locked() {
+  local output_file="$1"
+  local initial_snapshot="$2"
+  local payload_fn="$3"
+  local lock_file lock_dir current_snapshot tmp_out rc=0
+
+  lock_file="$(output_lock_path "$output_file")"
+  lock_dir="${lock_file}.d"
+
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$lock_file"
+    flock -x 9
+  else
+    while ! mkdir "$lock_dir" 2>/dev/null; do
+      sleep 0.05
+    done
+  fi
+
+  current_snapshot="$(snapshot_output_file "$output_file")"
+  if [[ "$current_snapshot" != "$initial_snapshot" ]]; then
+    echo "error: conflicting update detected for $output_file: another deployment updated it while this run was in flight; refusing to overwrite newer record" >&2
+    rc=1
+  else
+    tmp_out="$(mktemp "${output_file}.tmp.XXXXXX")"
+    if "$payload_fn" > "$tmp_out"; then
+      mv -f "$tmp_out" "$output_file"
+    else
+      rm -f "$tmp_out"
+      rc=1
+    fi
+  fi
+
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>&-
+  else
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
+
+  return "$rc"
+}
+
+emit_provenance_only_payload() {
+  printf '{\n'
+  printf '  "provenance": {\n'
+  emit_provenance_fields "${WASM_HASH:-}"
+  printf '  }\n'
+  printf '}\n'
+}
+
+emit_deployment_payload() {
+  printf '{\n'
+  printf '  "WillContract": "%s",\n' "$(json_escape "$CONTRACT_ID")"
+  printf '  "network": "%s",\n' "$(json_escape "$NETWORK")"
+  printf '  "rpcUrl": "%s",\n' "$(json_escape "$RPC_URL")"
+  printf '  "identity": "%s",\n' "$(json_escape "$DEPLOY_IDENTITY")"
+  printf '  "deployedAt": "%s",\n' "$(json_escape "$DEPLOYED_AT")"
+  printf '  "wasmHash": "%s",\n' "$(json_escape "$WASM_HASH")"
+  printf '  "provenance": {\n'
+  emit_provenance_fields "$WASM_HASH"
+  printf '  }\n'
+  printf '}\n'
+}
+
+INITIAL_OUTPUT_SNAPSHOT="$(snapshot_output_file "$OUTPUT_FILE")"
+
 if [[ "$EMIT_PROVENANCE_ONLY" == "1" ]]; then
   capture_git_provenance
   capture_tool_provenance
-  mkdir -p "$(dirname "$OUTPUT_FILE")"
-  {
-    printf '{\n'
-    printf '  "provenance": {\n'
-    emit_provenance_fields "${WASM_HASH:-}"
-    printf '  }\n'
-    printf '}\n'
-  } > "$OUTPUT_FILE"
+  write_output_file_locked "$OUTPUT_FILE" "$INITIAL_OUTPUT_SNAPSHOT" emit_provenance_only_payload
   echo "==> Wrote provenance-only record to $OUTPUT_FILE"
   exit 0
 fi
@@ -220,11 +321,7 @@ if [[ ! -f "$WASM_PATH" ]]; then
 fi
 
 echo "==> Computing SHA-256 hash of deployed WASM bytecode"
-if command -v sha256sum >/dev/null 2>&1; then
-  WASM_HASH="$(sha256sum "$WASM_PATH" | awk '{print $1}')"
-else
-  WASM_HASH="$(shasum -a 256 "$WASM_PATH" | awk '{print $1}')"
-fi
+WASM_HASH="$(compute_sha256 "$WASM_PATH")"
 if [[ -z "$WASM_HASH" ]]; then
   echo "error: failed to compute SHA-256 hash of $WASM_PATH" >&2
   exit 1
@@ -278,11 +375,7 @@ stellar contract fetch \
   --network "$NETWORK" \
   --rpc-url "$RPC_URL" \
   --out-file "$FETCHED_WASM"
-if command -v sha256sum >/dev/null 2>&1; then
-  DEPLOYED_WASM_HASH="$(sha256sum "$FETCHED_WASM" | awk '{print $1}')"
-else
-  DEPLOYED_WASM_HASH="$(shasum -a 256 "$FETCHED_WASM" | awk '{print $1}')"
-fi
+DEPLOYED_WASM_HASH="$(compute_sha256 "$FETCHED_WASM")"
 echo "==> Deployed WASM SHA-256: $DEPLOYED_WASM_HASH"
 
 if [[ "$DEPLOYED_WASM_HASH" != "$WASM_HASH" ]]; then
@@ -292,20 +385,7 @@ if [[ "$DEPLOYED_WASM_HASH" != "$WASM_HASH" ]]; then
 fi
 echo "==> OK: deployed bytecode hash matches local WASM SHA-256"
 
-mkdir -p "$(dirname "$OUTPUT_FILE")"
-{
-  printf '{\n'
-  printf '  "WillContract": "%s",\n' "$(json_escape "$CONTRACT_ID")"
-  printf '  "network": "%s",\n' "$(json_escape "$NETWORK")"
-  printf '  "rpcUrl": "%s",\n' "$(json_escape "$RPC_URL")"
-  printf '  "identity": "%s",\n' "$(json_escape "$DEPLOY_IDENTITY")"
-  printf '  "deployedAt": "%s",\n' "$(json_escape "$DEPLOYED_AT")"
-  printf '  "wasmHash": "%s",\n' "$(json_escape "$WASM_HASH")"
-  printf '  "provenance": {\n'
-  emit_provenance_fields "$WASM_HASH"
-  printf '  }\n'
-  printf '}\n'
-} > "$OUTPUT_FILE"
+write_output_file_locked "$OUTPUT_FILE" "$INITIAL_OUTPUT_SNAPSHOT" emit_deployment_payload
 
 echo "==> Wrote $OUTPUT_FILE"
 echo
