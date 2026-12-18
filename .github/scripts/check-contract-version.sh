@@ -43,11 +43,36 @@ patch=$((contract_version % 1000))
 decoded_version="${major}.${minor}.${patch}"
 
 # --- Extract the crate version from Cargo.toml ------------------------------
+#
+# Read the package version independently of TOML layout (#422): the `version`
+# key may appear in any table order, with arbitrary valid TOML spacing around
+# `=` (e.g. `version="x"`, `version = "x"`, `version   =   "x"`), and other
+# tables (e.g. `[dependencies]`) may also contain a `version` key. We therefore
+# track the current table header and only accept a `version` assignment that
+# belongs to the `[package]` table.
 
-cargo_version="$(grep -m1 -E '^version = "' "$CARGO_TOML" | sed -E 's/^version = "(.*)"$/\1/')"
+cargo_version=""
+current_table=""
+while IFS= read -r line || [[ -n "$line" ]]; do
+  # Strip trailing comments and surrounding whitespace for header detection.
+  trimmed="${line%%#*}"
+  trimmed="$(printf '%s' "$trimmed" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+  [[ -z "$trimmed" ]] && continue
+
+  if [[ "$trimmed" =~ ^\[([^]]+)\]$ ]]; then
+    current_table="${BASH_REMATCH[1]}"
+    current_table="$(printf '%s' "$current_table" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    continue
+  fi
+
+  if [[ "$current_table" == "package" && "$trimmed" =~ ^version[[:space:]]*=[[:space:]]*\"([^\"]*)\" ]]; then
+    cargo_version="${BASH_REMATCH[1]}"
+    break
+  fi
+done < "$CARGO_TOML"
 
 if [[ -z "$cargo_version" ]]; then
-  echo "::error::could not find 'version = \"...\"' in $CARGO_TOML"
+  echo "::error::could not find 'version = \"...\"' in the [package] table of $CARGO_TOML"
   exit 1
 fi
 
