@@ -28,7 +28,8 @@
 # STELLAR_BIN overrides the exporter binary (used by the tests).
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="${EXPORT_SPEC_ROOT:-${REPO_ROOT:-$PWD}}"
+ROOT_DIR="$(cd "$ROOT_DIR" && pwd)"
 cd "$ROOT_DIR"
 
 usage() {
@@ -68,6 +69,26 @@ export_spec() {
     --output "$out"
 }
 
+# Validate an exported spec payload before it is accepted as a snapshot.
+# Rejects empty files, malformed JSON, and JSON that does not have the
+# expected top-level spec shape. Returns nonzero on any failure.
+validate_spec() {
+  local path="$1"
+  if [[ ! -s "$path" ]]; then
+    echo "error: exporter produced no output; snapshot left untouched" >&2
+    return 1
+  fi
+  if ! jq -e . "$path" >/dev/null 2>&1; then
+    echo "error: exporter produced malformed JSON; snapshot left untouched" >&2
+    return 1
+  fi
+  if ! jq -e 'type == "object" and (has("functions") or has("entries"))' "$path" >/dev/null 2>&1; then
+    echo "error: exporter produced JSON of unexpected shape; snapshot left untouched" >&2
+    return 1
+  fi
+  return 0
+}
+
 echo "Building will contract (canonical locked release build)..."
 "${ROOT_DIR}/scripts/build-wasm.sh" will
 
@@ -98,7 +119,13 @@ if [[ "${check_mode}" -eq 0 ]]; then
   fresh_path="${tmp_dir}/will-v${version}.json"
 
   echo "Exporting spec to ${out_path}..."
-  export_spec "${fresh_path}"
+  if ! export_spec "${fresh_path}"; then
+    echo "error: spec export failed; snapshot left untouched" >&2
+    exit 1
+  fi
+  if ! validate_spec "${fresh_path}"; then
+    exit 1
+  fi
   mv -f "${fresh_path}" "${out_path}"
   echo "Done. Diff ${out_path} against the previous version to review drift."
   exit 0
@@ -115,8 +142,7 @@ if ! export_spec "$tmp_file"; then
   exit 1
 fi
 
-if [[ ! -s "$tmp_file" ]]; then
-  echo "error: exporter produced no output; snapshot left untouched" >&2
+if ! validate_spec "$tmp_file"; then
   exit 1
 fi
 
@@ -125,7 +151,8 @@ if [[ ! -f "$out_path" ]]; then
   exit 1
 fi
 if ! diff -u "$out_path" "$tmp_file"; then
-  echo "error: $out_path is stale; run scripts/export-spec.sh" >&2
+  echo "error: $out_path is stale; regenerate it with:" >&2
+  echo "  scripts/export-spec.sh --update-unreleased" >&2
   exit 1
 fi
 echo "Spec snapshot $out_path is up to date."

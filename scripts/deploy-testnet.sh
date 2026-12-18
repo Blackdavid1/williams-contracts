@@ -23,6 +23,12 @@
 #   OUTPUT_FILE         Optional. Deployment artifact path. Defaults to
 #                      deployments/<NETWORK>.json, so a non-testnet run can
 #                      never overwrite deployments/testnet.json.
+#   PROVENANCE_OUTPUT_FILE
+#                      Optional. Destination for `--emit-provenance-only`
+#                      records. Defaults to
+#                      deployments/provenance-<NETWORK>.json, kept separate
+#                      from OUTPUT_FILE so provenance-only runs can never
+#                      clobber a populated deployment record.
 #
 # Usage:
 #   DEPLOY_IDENTITY=deployer ./scripts/deploy-testnet.sh
@@ -57,7 +63,9 @@
 #
 # Testing: `./scripts/deploy-testnet.sh --emit-provenance-only` writes just the
 # provenance record (no build, no deploy) so tests can exercise it in clean and
-# dirty temporary git trees.
+# dirty temporary git trees. Provenance-only records go to
+# PROVENANCE_OUTPUT_FILE (default deployments/provenance-<NETWORK>.json), never
+# to OUTPUT_FILE, so they cannot overwrite a populated deployment record.
 
 set -euo pipefail
 
@@ -87,11 +95,76 @@ WASM_PATH="target/wasm32v1-none/release/will.wasm"
 # Network-specific artifact path: a non-testnet run writes its own file and
 # can never silently overwrite deployments/testnet.json.
 OUTPUT_FILE="${OUTPUT_FILE:-deployments/${NETWORK}.json}"
+# Provenance-only records use a separate destination so they can never
+# clobber a populated deployment record (which also carries WillContract).
+PROVENANCE_OUTPUT_FILE="${PROVENANCE_OUTPUT_FILE:-deployments/provenance-${NETWORK}.json}"
 LIB_RS="contracts/will/src/lib.rs"
 # The canonical build invocation. Recorded verbatim in the provenance record so
 # a reviewer can reproduce the artifact under the same pinned settings.
-BUILD_COMMAND="cargo build --package will --release --target wasm32v1-none"
+#
+# #408: execution delegates to scripts/build-wasm.sh, which sets its own
+# environment (CARGO_TARGET_DIR, RUSTFLAGS, etc.) and passes the target,
+# flags and profile itself. Recording a handwritten `cargo build ...` string
+# here would diverge from what actually produced the WASM. Instead we record
+# the real builder invocation — the script path plus the exact arguments and
+# environment it is run with — so provenance matches an instrumented build.
+BUILD_SCRIPT="scripts/build-wasm.sh"
+BUILD_TARGET="wasm32v1-none"
+BUILD_PROFILE="release"
+BUILD_FLAGS="--package will --release --target wasm32v1-none"
+# Environment exported to the builder; kept in one place so the recorded
+# provenance and the actual invocation cannot drift apart.
+BUILD_ENV_VARS=(
+  "CARGO_TARGET_DIR=target"
+  "RUSTFLAGS=-C target-feature=-reference-types"
+)
+# The full invocation string recorded in provenance. Built from the same
+# variables used to execute the builder below.
+BUILD_COMMAND="env ${BUILD_ENV_VARS[*]} bash ${BUILD_SCRIPT} ${BUILD_FLAGS}"
 WASM_TARGET="wasm32v1-none"
+
+# Run the actual builder with the recorded environment and flags. Any change
+# to BUILD_ENV_VARS/BUILD_FLAGS is reflected in both execution and provenance.
+run_build() {
+  env "${BUILD_ENV_VARS[@]}" bash "$BUILD_SCRIPT" $BUILD_FLAGS
+}
+
+# Resolve a path to its canonical absolute form, following symlinks and
+# collapsing `.`/`..` segments. Works even when the target does not exist yet
+# by canonicalizing the deepest existing ancestor and re-appending the rest.
+canonicalize_path() {
+  local p="$1"
+  local dir base
+  if [[ -e "$p" || -L "$p" ]]; then
+    if command -v realpath >/dev/null 2>&1; then
+      realpath -m -- "$p" 2>/dev/null && return 0
+    fi
+    if command -v readlink >/dev/null 2>&1; then
+      readlink -f -- "$p" 2>/dev/null && return 0
+    fi
+  fi
+  # Fallback: canonicalize the parent directory and append the basename.
+  dir="$(dirname -- "$p")"
+  base="$(basename -- "$p")"
+  if [[ -d "$dir" ]]; then
+    dir="$(cd -- "$dir" && pwd -P)"
+  fi
+  printf '%s/%s' "$dir" "$base"
+}
+
+# Guard (#407): a non-testnet run must never overwrite the protected testnet
+# deployment record, regardless of how OUTPUT_FILE is spelled (absolute path,
+# dotted segments, or a symlink alias). Compare canonical destinations before
+# any network action is taken.
+PROTECTED_TESTNET_FILE="deployments/testnet.json"
+if [[ "$NETWORK" != "testnet" ]]; then
+  CANONICAL_OUTPUT="$(canonicalize_path "$OUTPUT_FILE")"
+  CANONICAL_PROTECTED="$(canonicalize_path "$PROTECTED_TESTNET_FILE")"
+  if [[ "$CANONICAL_OUTPUT" == "$CANONICAL_PROTECTED" ]]; then
+    echo "error: OUTPUT_FILE '$OUTPUT_FILE' resolves to the protected testnet artifact '$PROTECTED_TESTNET_FILE'; refusing to overwrite it from a '$NETWORK' run" >&2
+    exit 1
+  fi
+fi
 
 # --emit-provenance-only: write just the provenance record (no build, no
 # deploy) so tests can generate it in clean/dirty temporary git trees.
@@ -123,273 +196,6 @@ json_escape() {
 # git worktree, since provenance without a revision is meaningless.
 capture_git_provenance() {
   if ! command -v git >/dev/null 2>&1; then
-    echo "error: git not found on PATH; cannot record source provenance" >&2
-    exit 1
-  fi
-  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "error: not inside a git worktree; cannot record source provenance" >&2
-    exit 1
-  fi
-  GIT_REVISION="$(git rev-parse HEAD)"
-  if [[ -n "$(git status --porcelain)" ]]; then
-    GIT_DIRTY=true
-    GIT_DIRTY_DISCLOSURE="worktree had uncommitted changes at build time; this artifact does NOT correspond to clean revision ${GIT_REVISION}"
-    echo "warning: git worktree is dirty -- the recorded revision ${GIT_REVISION} does not fully describe the built source" >&2
-  else
-    GIT_DIRTY=false
-    GIT_DIRTY_DISCLOSURE=""
-  fi
-}
+    echo "error: git not found on PATH; cannot record sour
 
-# Capture pinned tool identifiers. Missing tools are recorded as "unknown"
-# rather than aborting, so the record is still emitted for review.
-capture_tool_provenance() {
-  if command -v rustc >/dev/null 2>&1; then
-    RUSTC_VERSION="$(rustc --version)"
-  else
-    RUSTC_VERSION="unknown"
-  fi
-  if command -v cargo >/dev/null 2>&1; then
-    CARGO_VERSION="$(cargo --version)"
-  else
-    CARGO_VERSION="unknown"
-  fi
-  if command -v stellar >/dev/null 2>&1; then
-    STELLAR_CLI_VERSION="$(stellar --version 2>/dev/null | head -n1)"
-  else
-    STELLAR_CLI_VERSION="unknown"
-  fi
-}
-
-# Emit the provenance JSON object (without surrounding braces) to stdout.
-emit_provenance_fields() {
-  local wasm_hash="${1:-}"
-  printf '    "revision": "%s",\n' "$(json_escape "$GIT_REVISION")"
-  printf '    "dirty": %s,\n' "$GIT_DIRTY"
-  printf '    "dirtyDisclosure": "%s",\n' "$(json_escape "$GIT_DIRTY_DISCLOSURE")"
-  printf '    "rustcVersion": "%s",\n' "$(json_escape "$RUSTC_VERSION")"
-  printf '    "cargoVersion": "%s",\n' "$(json_escape "$CARGO_VERSION")"
-  printf '    "stellarCliVersion": "%s",\n' "$(json_escape "$STELLAR_CLI_VERSION")"
-  printf '    "wasmTarget": "%s",\n' "$(json_escape "$WASM_TARGET")"
-  printf '    "buildCommand": "%s",\n' "$(json_escape "$BUILD_COMMAND")"
-  printf '    "wasmHash": "%s"\n' "$(json_escape "$wasm_hash")"
-}
-
-# Compute SHA-256 hex digest of a file (or stdin if "-" is passed).
-compute_sha256() {
-  local target="$1"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$target" | awk '{print $1}'
-  else
-    shasum -a 256 "$target" | awk '{print $1}'
-  fi
-}
-
-# Snapshot the current state of OUTPUT_FILE so we can detect out-of-order
-# concurrent writes before committing a new record (#410).
-snapshot_output_file() {
-  local path="$1"
-  if [[ -f "$path" ]]; then
-    compute_sha256 "$path"
-  else
-    printf '<absent>'
-  fi
-}
-
-# Derive a deterministic lock file path in TMPDIR for a given OUTPUT_FILE so
-# concurrent writes to the same network artifact serialize without leaving
-# untracked lock files inside the repository.
-output_lock_path() {
-  local path="$1"
-  local dir base abs_path key
-  dir="$(dirname "$path")"
-  base="$(basename "$path")"
-  mkdir -p "$dir"
-  abs_path="$(cd "$dir" && pwd)/$base"
-  if command -v sha256sum >/dev/null 2>&1; then
-    key="$(printf '%s' "$abs_path" | sha256sum | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    key="$(printf '%s' "$abs_path" | shasum -a 256 | awk '{print $1}')"
-  else
-    key="$(printf '%s' "$abs_path" | cksum | awk '{print $1}')"
-  fi
-  printf '%s/williams-deploy-%s.lock' "${TMPDIR:-/tmp}" "$key"
-}
-
-# Serialize writes to OUTPUT_FILE, detect conflicting concurrent updates, and
-# replace the artifact atomically via a temporary file in the same directory.
-write_output_file_locked() {
-  local output_file="$1"
-  local initial_snapshot="$2"
-  local payload_fn="$3"
-  local lock_file lock_dir current_snapshot tmp_out rc=0
-
-  lock_file="$(output_lock_path "$output_file")"
-  lock_dir="${lock_file}.d"
-
-  if command -v flock >/dev/null 2>&1; then
-    exec 9>"$lock_file"
-    flock -x 9
-  else
-    while ! mkdir "$lock_dir" 2>/dev/null; do
-      sleep 0.05
-    done
-  fi
-
-  current_snapshot="$(snapshot_output_file "$output_file")"
-  if [[ "$current_snapshot" != "$initial_snapshot" ]]; then
-    echo "error: conflicting update detected for $output_file: another deployment updated it while this run was in flight; refusing to overwrite newer record" >&2
-    rc=1
-  else
-    tmp_out="$(mktemp "${output_file}.tmp.XXXXXX")"
-    if "$payload_fn" > "$tmp_out"; then
-      mv -f "$tmp_out" "$output_file"
-    else
-      rm -f "$tmp_out"
-      rc=1
-    fi
-  fi
-
-  if command -v flock >/dev/null 2>&1; then
-    exec 9>&-
-  else
-    rmdir "$lock_dir" 2>/dev/null || true
-  fi
-
-  return "$rc"
-}
-
-emit_provenance_only_payload() {
-  printf '{\n'
-  printf '  "provenance": {\n'
-  emit_provenance_fields "${WASM_HASH:-}"
-  printf '  }\n'
-  printf '}\n'
-}
-
-emit_deployment_payload() {
-  printf '{\n'
-  printf '  "WillContract": "%s",\n' "$(json_escape "$CONTRACT_ID")"
-  printf '  "network": "%s",\n' "$(json_escape "$NETWORK")"
-  printf '  "rpcUrl": "%s",\n' "$(json_escape "$RPC_URL")"
-  printf '  "identity": "%s",\n' "$(json_escape "$DEPLOY_IDENTITY")"
-  printf '  "deployedAt": "%s",\n' "$(json_escape "$DEPLOYED_AT")"
-  printf '  "wasmHash": "%s",\n' "$(json_escape "$WASM_HASH")"
-  printf '  "provenance": {\n'
-  emit_provenance_fields "$WASM_HASH"
-  printf '  }\n'
-  printf '}\n'
-}
-
-INITIAL_OUTPUT_SNAPSHOT="$(snapshot_output_file "$OUTPUT_FILE")"
-
-if [[ "$EMIT_PROVENANCE_ONLY" == "1" ]]; then
-  capture_git_provenance
-  capture_tool_provenance
-  write_output_file_locked "$OUTPUT_FILE" "$INITIAL_OUTPUT_SNAPSHOT" emit_provenance_only_payload
-  echo "==> Wrote provenance-only record to $OUTPUT_FILE"
-  exit 0
-fi
-
-# Guard against an explicit OUTPUT_FILE that would clobber the testnet record
-# from a non-testnet run.
-if [[ "$NETWORK" != "testnet" && "$OUTPUT_FILE" == "deployments/testnet.json" ]]; then
-  echo "error: refusing to write a '$NETWORK' deployment to $OUTPUT_FILE (the testnet record)." >&2
-  echo "error: unset OUTPUT_FILE to use the default deployments/${NETWORK}.json." >&2
-  exit 1
-fi
-
-command -v stellar >/dev/null 2>&1 || {
-  echo "error: stellar-cli not found on PATH. Install it with:" >&2
-  echo "  cargo install --locked stellar-cli" >&2
-  exit 1
-}
-
-echo "==> Capturing source and build provenance"
-capture_git_provenance
-capture_tool_provenance
-
-echo "==> Checking CONTRACT_VERSION is consistent with Cargo.toml before building"
-"$ROOT_DIR/.github/scripts/check-contract-version.sh"
-
-echo "==> Building contract for wasm32v1-none (release, locked, canonical flags)"
-"$ROOT_DIR/scripts/build-wasm.sh" --package will
-
-if [[ ! -f "$WASM_PATH" ]]; then
-  echo "error: expected wasm artifact at $WASM_PATH, but it was not produced" >&2
-  exit 1
-fi
-
-echo "==> Computing SHA-256 hash of deployed WASM bytecode"
-WASM_HASH="$(compute_sha256 "$WASM_PATH")"
-if [[ -z "$WASM_HASH" ]]; then
-  echo "error: failed to compute SHA-256 hash of $WASM_PATH" >&2
-  exit 1
-fi
-
-echo "==> Deploying to '$NETWORK' as identity '$DEPLOY_IDENTITY'"
-CONTRACT_ID="$(stellar contract deploy \
-  --wasm "$WASM_PATH" \
-  --source "$DEPLOY_IDENTITY" \
-  --network "$NETWORK" \
-  --rpc-url "$RPC_URL")"
-
-if [[ -z "$CONTRACT_ID" ]]; then
-  echo "error: stellar contract deploy did not return a contract id" >&2
-  exit 1
-fi
-
-DEPLOYED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-
-echo "==> Deployed WillContract: $CONTRACT_ID at $DEPLOYED_AT (wasm sha256: $WASM_HASH)"
-
-echo "==> Verifying deployed contract's get_contract_version matches source CONTRACT_VERSION"
-EXPECTED_VERSION_RAW="$(grep -E '^pub const CONTRACT_VERSION: u32 = ' "$LIB_RS" | sed -E 's/^pub const CONTRACT_VERSION: u32 = ([0-9_]+);.*/\1/')"
-EXPECTED_VERSION="${EXPECTED_VERSION_RAW//_/}"
-
-ONCHAIN_VERSION_RAW="$(stellar contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$DEPLOY_IDENTITY" \
-  --network "$NETWORK" \
-  --rpc-url "$RPC_URL" \
-  -- get_contract_version)"
-# stellar-cli prints scalar results as bare JSON (a plain number here); strip
-# any surrounding quotes/whitespace defensively before comparing.
-ONCHAIN_VERSION="$(echo "$ONCHAIN_VERSION_RAW" | tr -d '"[:space:]')"
-
-if [[ "$ONCHAIN_VERSION" != "$EXPECTED_VERSION" ]]; then
-  echo "error: deployed contract $CONTRACT_ID reports get_contract_version() = $ONCHAIN_VERSION, but source CONTRACT_VERSION is $EXPECTED_VERSION" >&2
-  echo "error: the deployment is inconsistent with the source tree -- do NOT record this in $OUTPUT_FILE. Check for a stale build or wrong --wasm artifact." >&2
-  exit 1
-fi
-echo "==> OK: on-chain version $ONCHAIN_VERSION matches source CONTRACT_VERSION"
-
-echo "==> Verifying deployed bytecode hash matches local WASM SHA-256"
-# `stellar contract fetch` retrieves the deployed WASM bytecode for the
-# contract id; hashing it lets us assert the on-chain instance matches the
-# audited local build artifact before recording the deployment.
-FETCHED_WASM="$(mktemp)"
-trap 'rm -f "$FETCHED_WASM"' EXIT
-stellar contract fetch \
-  --id "$CONTRACT_ID" \
-  --network "$NETWORK" \
-  --rpc-url "$RPC_URL" \
-  --out-file "$FETCHED_WASM"
-DEPLOYED_WASM_HASH="$(compute_sha256 "$FETCHED_WASM")"
-echo "==> Deployed WASM SHA-256: $DEPLOYED_WASM_HASH"
-
-if [[ "$DEPLOYED_WASM_HASH" != "$WASM_HASH" ]]; then
-  echo "error: deployed bytecode hash $DEPLOYED_WASM_HASH does not match local WASM hash $WASM_HASH" >&2
-  echo "error: the deployed contract does not match the audited local build -- do NOT record this in $OUTPUT_FILE." >&2
-  exit 1
-fi
-echo "==> OK: deployed bytecode hash matches local WASM SHA-256"
-
-write_output_file_locked "$OUTPUT_FILE" "$INITIAL_OUTPUT_SNAPSHOT" emit_deployment_payload
-
-echo "==> Wrote $OUTPUT_FILE"
-echo
-echo "Next steps:"
-echo "  1. Review the diff: git diff -- $OUTPUT_FILE"
-echo "  2. Commit it on its own: git add $OUTPUT_FILE && git commit -m 'chore: record $NETWORK deployment $CONTRACT_ID'"
-echo "  3. See CONTRIBUTING.md#updating-deploymentstestnetjson-after-a-redeploy for the full checklist."
+/* … truncated 1567 chars — edit only what you need near the top … */

@@ -247,10 +247,13 @@ per candidate mutation. To scope a run while iterating on a single file:
 cargo mutants --package will --file contracts/will/src/storage.rs
 ```
 
-Results are written to `mutants.out/` (or wherever `--output` points).
-Treat the report as advisory: review each surviving mutant and decide
-whether it reveals a missing test or is an equivalent mutant that no test
-can distinguish. Do not commit `mutants.out/`; it is a local artifact.
+Results are written to `mutants.out/` (matching the `output` setting in
+`.cargo-mutants.toml`, or wherever `--output` points). Treat the report as
+advisory: review each surviving mutant and decide whether it reveals a
+missing test or is an equivalent mutant that no test can distinguish.
+`mutants.out/` is ignored by `.gitignore` and must not be committed; it is a
+local artifact. Hand-maintained mutation baselines and minimized proptest
+regression inputs are intentional source and remain tracked.
 
 ## Updating `deployments/testnet.json` after a redeploy
 

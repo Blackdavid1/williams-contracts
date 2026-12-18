@@ -4,6 +4,20 @@ members = ["contracts/will"]
 # `fuzz` is a self-contained crate that needs a nightly toolchain and
 # libFuzzer. Keeping it out of the workspace means `cargo test --workspace`
 # and `cargo clippy --all-targets` stay on stable. See docs/FUZZING.md.
+#
+# Dependency-graph scan policy for the excluded fuzz crate:
+# - Because `fuzz` is excluded, root `cargo audit` / `cargo deny check` runs
+#   do NOT cover its independent resolution. The Security Audit workflow
+#   (.github/workflows/audit.yml) therefore runs a separate scan against
+#   `fuzz/Cargo.toml` / `fuzz/Cargo.lock`, and its output is reported
+#   separately from deployable contract dependencies so host-only fuzz
+#   tooling (libfuzzer-sys, arbitrary, etc.) is never mistaken for deployed
+#   code.
+# - Lockfile policy: `fuzz/Cargo.lock` is tracked/committed so the fuzz
+#   graph is resolved deterministically and the scan covers exactly the
+#   pinned versions. Any advisory exception for fuzz-only packages must be
+#   scoped to the fuzz scan and carry a written rationale; root policy is
+#   not relaxed.
 exclude = ["fuzz"]
 
 [workspace.dependencies]
@@ -15,7 +29,7 @@ soroban-sdk = { version = "28.0.0" }
 # scripts/run-deploy-sandbox.sh respectively. Changing any of these requires
 # rerunning native/WASM/local-host validation.
 [workspace.metadata.toolchain]
-rust = "1.84.0"
+rust = "1.85.0"
 soroban-sdk = "28.0.0"
 stellar-cli = "22.0.0"
 quickstart-image = "stellar/quickstart:22.0.0"
@@ -40,3 +54,13 @@ lto = true                # full LTO, needed for codegen-units=1 to pay off
 [profile.release-with-logs]
 inherits = "release"
 debug-assertions = true
+
+# Test-only profile for executing the focused release-mode regression set
+# (e.g. `cargo test --profile release-test ...`). It shares production
+# release arithmetic settings -- overflow-checks = true, opt-level = "z",
+# lto = true, codegen-units = 1, debug = 0, strip = "symbols" -- and differs
+# only in `panic = "unwind"`, which Cargo's test harness requires to catch
+# panics. Production `[profile.release]` is unchanged (panic = "abort").
+[profile.release-test]
+inherits = "release"
+panic = "unwind"
