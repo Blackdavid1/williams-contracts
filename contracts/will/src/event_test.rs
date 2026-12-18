@@ -171,3 +171,93 @@ fn will_created_event_with_guardians_included() {
         "will_created must carry the beneficiary list even when guardians are set"
     );
 }
+
+/// Verify that `will_split` publishes a bounded per-token receipt whose
+/// entries match the token balances actually credited to each child.
+#[test]
+fn will_split_event_includes_per_token_child_allocations() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(CREATED_AT);
+
+    let owner = Address::generate(&env);
+    let sac_a = env.register_stellar_asset_contract_v2(owner.clone());
+    let token_a = sac_a.address();
+    StellarAssetClient::new(&env, &token_a).mint(&owner, &1_000_000_000);
+
+    let sac_b = env.register_stellar_asset_contract_v2(owner.clone());
+    let token_b = sac_b.address();
+    StellarAssetClient::new(&env, &token_b).mint(&owner, &1_000_000_000);
+
+    let contract_id = env.register(WillContract, ());
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let child_a = Address::generate(&env);
+    let child_b = Address::generate(&env);
+    let beneficiaries = vec![
+        &env,
+        Beneficiary {
+            address: child_a.clone(),
+            allocation: Allocation::Percentage(6_000),
+        },
+        Beneficiary {
+            address: child_b.clone(),
+            allocation: Allocation::Percentage(4_000),
+        },
+    ];
+    let tokens = vec![&env, (token_a.clone(), 1_000_000_i128), (token_b.clone(), 500_000_i128)];
+
+    let will_id = client.create_will(
+        &owner,
+        &tokens,
+        &beneficiaries,
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    client.trigger_will(&will_id);
+
+    let event = ev::find_event(
+        &env,
+        symbol_short!("split"),
+        Some(will_id),
+        "will_split",
+    );
+
+    let expected_allocations = vec![
+        &env,
+        (child_a.clone(), token_a.clone(), 600_000_i128),
+        (child_a.clone(), token_b.clone(), 300_000_i128),
+        (child_b.clone(), token_a.clone(), 400_000_i128),
+        (child_b.clone(), token_b.clone(), 200_000_i128),
+    ];
+
+    let expected = ev::expected_event(
+        &env,
+        &contract_id,
+        ev::topics(&env, symbol_short!("split"), &[will_id]),
+        (will_id, expected_allocations.clone()).into_val(&env),
+    );
+    assert_eq!(
+        event, expected,
+        "will_split receipt must publish every child token allocation"
+    );
+
+    let token_a_client = soroban_sdk::token::TokenClient::new(&env, &token_a);
+    let token_b_client = soroban_sdk::token::TokenClient::new(&env, &token_b);
+    for (child, token, amount) in expected_allocations.iter() {
+        let balance = if token == token_a {
+            token_a_client.balance(child)
+        } else {
+            token_b_client.balance(child)
+        };
+        assert_eq!(
+            balance, amount,
+            "receipt entry must match the child's on-chain token balance"
+        );
+    }
+}
