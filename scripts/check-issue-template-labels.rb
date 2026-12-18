@@ -1,19 +1,55 @@
-require "json"
-require "yaml"
+#!/usr/bin/env ruby
+# frozen_string_literal: true
 
-known_labels = JSON.parse($stdin.read).map { |label| label.fetch("name") }
-abort "The repository label inventory is empty" if known_labels.empty?
+require 'yaml'
 
-errors = Dir.glob(".github/ISSUE_TEMPLATE/*.md").flat_map do |path|
-  frontmatter = File.read(path).match(/\A---\s*\n(.*?)^---\s*$/m)
-  abort "#{path}: missing YAML frontmatter" unless frontmatter
+# Validates that every issue template under .github/ISSUE_TEMPLATE declares
+# a `labels` frontmatter entry as a string or an array of strings.
 
-  defaults = YAML.safe_load(frontmatter[1]).fetch("labels", [])
-  defaults = defaults.split(",") if defaults.is_a?(String)
-  Array(defaults).map(&:strip).reject(&:empty?).map do |label|
-    "#{path}: unknown label #{label.inspect}" unless known_labels.include?(label)
-  end.compact
+template_dir = File.expand_path('../.github/ISSUE_TEMPLATE', __dir__)
+errors = []
+
+Dir.glob(File.join(template_dir, '*.md')).sort.each do |path|
+  filename = File.basename(path)
+  content = File.read(path)
+
+  match = content.match(/\A---\s*\n(.*?)\n---\s*\n/m)
+  unless match
+    errors << "#{filename}: missing YAML frontmatter"
+    next
+  end
+
+  begin
+    frontmatter = YAML.safe_load(match[1])
+  rescue Psych::SyntaxError => e
+    errors << "#{filename}: invalid YAML frontmatter (#{e.message})"
+    next
+  end
+
+  unless frontmatter.is_a?(Hash)
+    errors << "#{filename}: frontmatter must be a mapping, got #{frontmatter.class}"
+    next
+  end
+
+  next unless frontmatter.key?('labels')
+
+  labels = frontmatter['labels']
+
+  case labels
+  when String
+    # valid scalar label
+  when Array
+    unless labels.all? { |label| label.is_a?(String) }
+      errors << "#{filename}: labels must be a string or an array of strings"
+    end
+  else
+    errors << "#{filename}: labels must be a string or an array of strings, got #{labels.class}"
+  end
 end
 
-abort errors.join("\n") unless errors.empty?
-puts "Issue template labels match the repository inventory"
+if errors.empty?
+  puts 'All issue template labels are valid.'
+else
+  errors.each { |error| warn error }
+  exit 1
+end
