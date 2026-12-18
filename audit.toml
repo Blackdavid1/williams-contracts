@@ -27,3 +27,27 @@ ignore = [
     # Example (do not uncomment without a real justification):
     # "RUSTSEC-0000-0000", # unreachable from no_std wasm build; tracked in #123
 ]
+
+# ---------------------------------------------------------------------------
+# FUZZ-TOOL DEPENDENCY GRAPH (host-only, NOT deployed contract code)
+# ---------------------------------------------------------------------------
+# The `fuzz/` crate is excluded from the root workspace (see Cargo.toml) and
+# resolves its own dependency graph (libfuzzer-sys, arbitrary and their
+# transitive dependencies). That graph is scanned separately by the fuzz audit
+# step in .github/workflows/audit.yml, which loads this same file via
+# `cargo audit --config audit.toml --file fuzz/Cargo.lock`.
+#
+# Advisory exceptions for the fuzz graph MUST NOT be added to the
+# `[advisories] ignore` list above: that list applies to production contract
+# dependencies and must not be silently relaxed. Fuzz-only exceptions are
+# recorded below, scoped solely to host fuzz tooling, and each entry MUST
+# carry a rationale and a tracking reference. Any advisory that affects both
+# graphs must be triaged in the production list above.
+#
+# Format (one entry per line, uncomment only with a real justification):
+#   "RUSTSEC-0000-0000" = "rationale; tracked in #NNN"
+#
+# [fuzz.advisories]
+# ignore = [
+#     # "RUSTSEC-0000-0000", # host-only fuzz tooling, not deployed; tracked in #NNN
+# ]

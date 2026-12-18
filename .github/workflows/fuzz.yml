@@ -1,0 +1,206 @@
+name: Fuzz Campaign
+
+on:
+  schedule:
+    # Independent fuzz campaign schedule (weekly, Mondays 03:00 UTC)
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 'Fuzz campaign duration per target in seconds (positive integer, max 3600)'
+        required: false
+        default: '300'
+        type: string
+      targets:
+        description: 'Comma-separated list of fuzz targets to run (empty = all targets)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FUZZ_SECONDS_DEFAULT: '300'
+  FUZZ_SECONDS_MAX: '3600'
+  FUZZ_CORPUS_DIR: fuzz/corpus
+
+jobs:
+  resolve-targets:
+    name: Resolve fuzz targets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      has_targets: ${{ steps.resolve.outputs.has_targets }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate targets
+        id: resolve
+        env:
+          REQUESTED_TARGETS: ${{ inputs.targets }}
+          FUZZ_SECONDS_INPUT: ${{ inputs.seconds }}
+          FUZZ_SECONDS_DEFAULT: ${{ env.FUZZ_SECONDS_DEFAULT }}
+          FUZZ_SECONDS_MAX: ${{ env.FUZZ_SECONDS_MAX }}
+        run: |
+          set -euo pipefail
+
+          # Validate seconds as a bounded positive integer.
+          seconds="${FUZZ_SECONDS_INPUT:-$FUZZ_SECONDS_DEFAULT}"
+          if ! [[ "$seconds" =~ ^[0-9]+$ ]]; then
+            echo "::error::seconds must be a positive integer, got: '$seconds'"
+            exit 1
+          fi
+          # Strip leading zeros to avoid octal interpretation.
+          seconds="$((10#$seconds))"
+          if [ "$seconds" -le 0 ] || [ "$seconds" -gt "$FUZZ_SECONDS_MAX" ]; then
+            echo "::error::seconds must be between 1 and ${FUZZ_SECONDS_MAX}, got: $seconds"
+            exit 1
+          fi
+          echo "seconds=$seconds" >> "$GITHUB_OUTPUT"
+
+          # Discover known fuzz targets from fuzz/fuzz_targets/.
+          known=()
+          if [ -d fuzz/fuzz_targets ]; then
+            while IFS= read -r -d '' file; do
+              known+=("$(basename "$file" .rs)")
+            done < <(find fuzz/fuzz_targets -maxdepth 1 -type f -name '*.rs' -print0 | sort -z)
+          fi
+          if [ "${#known[@]}" -eq 0 ]; then
+            echo "::error::No fuzz targets found in fuzz/fuzz_targets/"
+            exit 1
+          fi
+
+          # Build the selected target list.
+          selected=()
+          if [ -z "${REQUESTED_TARGETS//[[:space:]]/}" ]; then
+            selected=("${known[@]}")
+          else
+            IFS=',' read -r -a requested <<< "$REQUESTED_TARGETS"
+            for raw in "${requested[@]}"; do
+              target="$(echo "$raw" | xargs)"
+              [ -z "$target" ] && continue
+              found=0
+              for k in "${known[@]}"; do
+                if [ "$target" = "$k" ]; then
+                  found=1
+                  break
+                fi
+              done
+              if [ "$found" -ne 1 ]; then
+                echo "::error::Unrecognized fuzz target: '$target'. Known targets: ${known[*]}"
+                exit 1
+              fi
+              selected+=("$target")
+            done
+          fi
+
+          if [ "${#selected[@]}" -eq 0 ]; then
+            echo "::error::No targets selected"
+            exit 1
+          fi
+
+          # Emit JSON matrix of {target, seconds}.
+          matrix="["
+          first=1
+          for t in "${selected[@]}"; do
+            if [ "$first" -eq 0 ]; then
+              matrix+=","
+            fi
+            matrix+="{\"target\":\"${t}\",\"seconds\":${seconds}}"
+            first=0
+          done
+          matrix+="]"
+
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "has_targets=true" >> "$GITHUB_OUTPUT"
+          echo "Selected targets: ${selected[*]} (seconds=$seconds)"
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: resolve-targets
+    if: needs.resolve-targets.outputs.has_targets == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve-targets.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-fuzz-
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Restore fuzz corpus for target
+        id: corpus-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.FUZZ_CORPUS_DIR }}/${{ matrix.target }}
+          key: ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-
+
+      - name: Run fuzz campaign for target
+        id: fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          SECONDS_BUDGET: ${{ matrix.seconds }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${FUZZ_CORPUS_DIR}/${TARGET}"
+          # Validate seconds again as data before passing to libFuzzer.
+          if ! [[ "$SECONDS_BUDGET" =~ ^[0-9]+$ ]] || [ "$SECONDS_BUDGET" -le 0 ]; then
+            echo "::error::Invalid seconds budget: '$SECONDS_BUDGET'"
+            exit 1
+          fi
+          cargo fuzz run "$TARGET" "${FUZZ_CORPUS_DIR}/${TARGET}" -- \
+            -max_total_time="$SECONDS_BUDGET" \
+            -print_final_stats=1
+
+      - name: Save fuzz corpus for target
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.FUZZ_CORPUS_DIR }}/${{ matrix.target }}
+          key: ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+      - name: Upload crash artifacts for target
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}-${{ github.run_id }}
+          path: |
+            fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload fuzz results for target
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-results-${{ matrix.target }}-${{ github.run_id }}
+          path: |
+            ${{ env.FUZZ_CORPUS_DIR }}/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

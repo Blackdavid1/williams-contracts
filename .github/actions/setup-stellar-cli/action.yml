@@ -1,0 +1,37 @@
+name: Setup Stellar CLI
+description: Cache and install the Stellar CLI, verifying the installed version matches the pinned version.
+
+inputs:
+  version:
+    description: Pinned Stellar CLI version to install and verify.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Stellar CLI
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/bin/stellar
+        key: stellar-cli-${{ runner.os }}-${{ inputs.version }}
+
+    - name: Install Stellar CLI
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        STELLAR_CLI_VERSION: ${{ inputs.version }}
+      run: cargo install --locked stellar-cli --version "$STELLAR_CLI_VERSION"
+
+    - name: Verify Stellar CLI version
+      shell: bash
+      env:
+        STELLAR_CLI_VERSION: ${{ inputs.version }}
+      run: |
+        installed="$(stellar --version)"
+        echo "Installed: $installed"
+        expected="stellar ${STELLAR_CLI_VERSION}"
+        if ! printf '%s\n' "$installed" | grep -Fq "$expected"; then
+          echo "::error::Expected Stellar CLI version '$expected' but found '$installed'"
+          exit 1
+        fi
