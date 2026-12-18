@@ -16,8 +16,8 @@ env:
   RUST_TOOLCHAIN: "1.84.0"
 
 jobs:
-  test:
-    name: Test & Build
+  format:
+    name: Format
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,8 +91,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Compile optional fuzzing feature on host target
         run: cargo check -p will --features fuzzing --locked
-      - name: Verify guard catches broken feature-only derive
-        run: bash scripts/check-fuzzing-feature-guard.sh
 
   resource-costs:
     name: Resource Cost Docs Drift

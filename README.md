@@ -366,6 +366,29 @@ was explicitly archived) from one that never existed. This is documented on
 probe. See [issue #166](https://github.com/Williams/williams-contracts/issues/166)
 for the full context.
 
+These three situations are **distinct** and require different responses:
+
+| Situation | What happened | Correct response |
+|---|---|---|
+| **Never created** | The will id was never allocated | Nothing to recover; verify the id |
+| **Explicitly archived** | `archive_will` moved a terminal will to the `ArchivedWill` namespace | Read it with `get_archived_will`; `archive_will` is an application-level operation, not a network restoration |
+| **TTL-archived by the network** | Soroban archived the persistent entry after its TTL hit zero | Restore the existing ledger entry (see the runbook below) |
+
+> [!IMPORTANT]
+> **Do not deploy a new contract as a recovery shortcut.** A fresh deployment
+> has a different contract id and none of the existing ledger state, so it
+> cannot recover an archived instance or will. Network restoration recovers the
+> *existing* contract instance and its keys in place.
+
+For the operational recovery procedure — read-only diagnosis, identifying the
+ledger keys to restore, simulation and restoration with the required
+authorization and fees, and post-restoration verification that leaves
+beneficiary and accounting state untouched — see the
+[network-archived state restoration runbook](./docs/RESTORATION_RUNBOOK.md).
+It is version-verified against the [tested toolchain matrix](#tested-toolchain-matrix)
+and covers preserving failed-payout liabilities across restoration.
+=======
+
 ### What `archive_will` removes
 
 `archive_will` is permissionless: once a will is `Released`, `Cancelled` or

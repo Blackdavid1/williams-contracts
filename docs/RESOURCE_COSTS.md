@@ -392,6 +392,29 @@ is now invoked across high-frequency state-mutating entrypoints (`check_in`,
 (`emergency_checkin`, `release_inheritance`). Active wills now keep the parent
 contract instance alive without requiring external restoration.
 
+### Network archival is not application archival
+
+"Restored" above means **network-level archival**: the Soroban host has
+archived a ledger entry (contract instance, contract code, or a persistent
+`Will` key) because its TTL elapsed, and the entry must be restored to the
+ledger before it can be read or written again. This is distinct from:
+
+- **Explicit application archival** — `archive_will` marks a will as archived
+  in contract storage; the entry still exists and is readable, and this is not
+  a network restoration operation.
+- **Genuinely missing IDs** — a will ID that was never created (or a key that
+  was never written) cannot be restored; restoration only recovers entries that
+  exist in the network archive.
+- **Fresh deployment** — deploying a new contract instance creates a new
+  address and empty state. It does not recover existing ledger state and must
+  not be used as a recovery shortcut, since it discards live Will keys and any
+  outstanding failed-payout liabilities.
+
+For the operational recovery procedure — read-only diagnosis, identifying the
+ledger keys to restore, simulation/restoration, authorization and fees, and
+post-restoration verification — see the
+[network-archived state restoration runbook](RESTORATION_RUNBOOK.md).
+
 ## Proportional rounding and dust remainder semantics (issue #32)
 
 During `distribute` (invoked by `release_inheritance` and quorum-reaching

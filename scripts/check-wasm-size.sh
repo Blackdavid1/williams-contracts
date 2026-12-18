@@ -34,16 +34,43 @@ fi
 # Default budget if not supplied
 MAX_WASM_SIZE_BYTES="${MAX_WASM_SIZE_BYTES:-250000}"
 
-# Validate that the budget is a positive integer before proceeding
-if ! [[ "$MAX_WASM_SIZE_BYTES" =~ ^[0-9]+$ ]] || [[ "$MAX_WASM_SIZE_BYTES" -le 0 ]]; then
-  echo "ERROR: MAX_WASM_SIZE_BYTES must be a positive integer (got '${MAX_WASM_SIZE_BYTES}')." >&2
+# Validate that the budget is a positive decimal integer without leading zeros.
+# This avoids shell arithmetic overflow and octal interpretation (e.g. "08").
+if ! [[ "$MAX_WASM_SIZE_BYTES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: MAX_WASM_SIZE_BYTES must be a positive decimal integer without leading zeros (got '${MAX_WASM_SIZE_BYTES}')." >&2
   exit 1
 fi
 
-wasm_path="target/wasm32v1-none/release/will.wasm"
+# Compare two non-negative decimal integer strings without shell arithmetic.
+# Returns 0 if $1 <= $2, 1 otherwise.
+decimal_le() {
+  local a="$1" b="$2"
+  # Strip any leading zeros (defensive; inputs are already normalized).
+  a="${a#"${a%%[!0]*}"}"
+  b="${b#"${b%%[!0]*}"}"
+  [[ -z "$a" ]] && a="0"
+  [[ -z "$b" ]] && b="0"
+  if [[ ${#a} -ne ${#b} ]]; then
+    [[ ${#a} -lt ${#b} ]]
+    return
+  fi
+  [[ "$a" < "$b" || "$a" == "$b" ]]
+}
 
-echo "Building will contract (release, wasm32v1-none, locked)..."
+echo "Building will contract (release, locked)..."
 "${repo_root}/scripts/build-wasm.sh" will
+
+# Resolve the canonical artifact path from the build helper so a stale
+# artifact at a former location is never measured.
+wasm_path="$("${repo_root}/scripts/build-wasm.sh" --print)"
+if [[ -z "${wasm_path}" ]]; then
+  echo "ERROR: scripts/build-wasm.sh --print did not report an artifact path." >&2
+  exit 1
+fi
+# Resolve relative paths against the repository root.
+if [[ "${wasm_path}" != /* ]]; then
+  wasm_path="${repo_root}/${wasm_path}"
+fi
 
 if [[ ! -f "${wasm_path}" ]]; then
   echo "ERROR: ${wasm_path} does not exist after build." >&2
@@ -58,9 +85,21 @@ else
   wasm_size="$(stat -f%z "${wasm_path}")"
 fi
 
+if [[ "${wasm_size}" -eq 0 ]]; then
+  echo "ERROR: ${wasm_path} is empty (0 bytes); expected a compiled WASM module." >&2
+  exit 1
+fi
+
+# Verify the WASM magic bytes: 00 61 73 6d ("\0asm").
+magic="$(LC_ALL=C head -c 4 "${wasm_path}" | od -An -tx1 | tr -d ' \n')"
+if [[ "${magic}" != "0061736d" ]]; then
+  echo "ERROR: ${wasm_path} is not a valid WASM module (unexpected magic bytes '${magic}')." >&2
+  exit 1
+fi
+
 echo "Compiled WASM binary size: ${wasm_size} bytes (budget: ${MAX_WASM_SIZE_BYTES} bytes)"
 
-if [[ "${wasm_size}" -gt "${MAX_WASM_SIZE_BYTES}" ]]; then
+if ! decimal_le "${wasm_size}" "${MAX_WASM_SIZE_BYTES}"; then
   echo "ERROR: ${wasm_path} size (${wasm_size} bytes) exceeds budget of ${MAX_WASM_SIZE_BYTES} bytes!" >&2
   exit 1
 fi
