@@ -240,7 +240,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check Markdown links and anchors
-        run: .github/scripts/check-markdown-links.sh
+        run: bash .github/scripts/check-markdown-links.sh
 
   spec-freshness:
     # Runs scripts/export-spec.sh --check to verify that the committed JSON

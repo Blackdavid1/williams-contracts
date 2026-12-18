@@ -224,3 +224,234 @@ fn owner_refund_isolates_unavailable_token() {
     assert!(second.is_err());
     assert_eq!(token_b_client.balance(&owner), 1_000_000);
 }
+
+/// Fixture-based tests for `scripts/gen-api-table.py` (issues #401-#404).
+mod api_table_generator {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn script_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scripts")
+            .join("gen-api-table.py")
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "gen_api_table_{}_{}_{}",
+            label,
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn run_generator(dir: &Path, args: &[&str]) -> Output {
+        Command::new("python3")
+            .arg(script_path())
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run gen-api-table.py")
+    }
+
+    fn combined_output(output: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    const README_WITH_MARKERS: &str = "# API\n\n<!-- BEGIN API TABLE -->\nold\n<!-- END API TABLE -->\n";
+
+    fn write_readme(dir: &Path, content: &str) -> PathBuf {
+        let path = dir.join("README.md");
+        fs::write(&path, content).expect("write README");
+        path
+    }
+
+    #[test]
+    fn unknown_option_is_rejected_without_writing() {
+        let dir = temp_dir("unknown_option");
+        let readme = write_readme(&dir, README_WITH_MARKERS);
+
+        let output = run_generator(&dir, &["--chek"]);
+
+        assert!(!output.status.success(), "unknown flag must exit nonzero");
+        let text = combined_output(&output).to_lowercase();
+        assert!(
+            text.contains("usage"),
+            "expected usage message, got: {}",
+            combined_output(&output)
+        );
+        assert_eq!(
+            fs::read(&readme).expect("read README"),
+            README_WITH_MARKERS.as_bytes(),
+            "README must be unchanged after rejected option"
+        );
+    }
+
+    #[test]
+    fn missing_begin_delimiter_is_reported() {
+        let dir = temp_dir("missing_begin");
+        let content = "# API\n\nold\n<!-- END API TABLE -->\n";
+        let readme = write_readme(&dir, content);
+
+        let output = run_generator(&dir, &[]);
+
+        assert!(!output.status.success());
+        assert!(
+            combined_output(&output).contains("BEGIN API TABLE"),
+            "diagnostic must name the offending marker, got: {}",
+            combined_output(&output)
+        );
+        assert_eq!(fs::read(&readme).expect("read README"), content.as_bytes());
+    }
+
+    #[test]
+    fn missing_end_delimiter_is_reported() {
+        let dir = temp_dir("missing_end");
+        let content = "# API\n\n<!-- BEGIN API TABLE -->\nold\n";
+        let readme = write_readme(&dir, content);
+
+        let output = run_generator(&dir, &[]);
+
+        assert!(!output.status.success());
+        assert!(
+            combined_output(&output).contains("END API TABLE"),
+            "diagnostic must name the offending marker, got: {}",
+            combined_output(&output)
+        );
+        assert_eq!(fs::read(&readme).expect("read README"), content.as_bytes());
+    }
+
+    #[test]
+    fn reversed_delimiters_are_reported() {
+        let dir = temp_dir("reversed");
+        let content = "# API\n\n<!-- END API TABLE -->\nold\n<!-- BEGIN API TABLE -->\n";
+        let readme = write_readme(&dir, content);
+
+        let output = run_generator(&dir, &[]);
+
+        assert!(!output.status.success());
+        let text = combined_output(&output);
+        assert!(
+            text.contains("BEGIN API TABLE") || text.contains("END API TABLE"),
+            "diagnostic must name the offending marker, got: {}",
+            text
+        );
+        assert_eq!(fs::read(&readme).expect("read README"), content.as_bytes());
+    }
+
+    #[test]
+    fn repeated_delimiters_are_reported() {
+        let dir = temp_dir("repeated");
+        let content = "# API\n\n<!-- BEGIN API TABLE -->\nold\n<!-- END API TABLE -->\n\
+                       <!-- BEGIN API TABLE -->\nold2\n<!-- END API TABLE -->\n";
+        let readme = write_readme(&dir, content);
+
+        let output = run_generator(&dir, &[]);
+
+        assert!(!output.status.success());
+        let text = combined_output(&output);
+        assert!(
+            text.contains("BEGIN API TABLE") || text.contains("END API TABLE"),
+            "diagnostic must name the offending marker, got: {}",
+            text
+        );
+        assert_eq!(fs::read(&readme).expect("read README"), content.as_bytes());
+    }
+
+    const FIXTURE_LIB_RS: &str = r#"
+use soroban_sdk::{contract, contractimpl, Env, Vec};
+
+#[contract]
+pub struct FixtureContract;
+
+#[contractimpl]
+impl FixtureContract {
+    pub fn create_will(
+        env: Env,
+        owner: soroban_sdk::Address,
+        amounts: Vec<Vec<i128>>,
+        bounds: (u32, u32),
+        note: Option<soroban_sdk::String>,
+    ) -> u64 {
+        0
+    }
+
+    pub fn get_will(env: Env, id: u64) -> u64 {
+        id
+    }
+}
+
+pub fn unrelated_public_helper(env: Env, value: u64) -> u64 {
+    value
+}
+"#;
+
+    fn run_fixture_generation(label: &str) -> String {
+        let dir = temp_dir(label);
+        let src_dir = dir.join("contracts").join("will").join("src");
+        fs::create_dir_all(&src_dir).expect("create src dir");
+        fs::write(src_dir.join("lib.rs"), FIXTURE_LIB_RS).expect("write lib.rs");
+        let readme = write_readme(&dir, README_WITH_MARKERS);
+
+        let output = run_generator(&dir, &[]);
+        assert!(
+            output.status.success(),
+            "generator failed: {}",
+            combined_output(&output)
+        );
+        fs::read_to_string(&readme).expect("read generated README")
+    }
+
+    #[test]
+    fn only_contract_entrypoints_are_listed() {
+        let readme = run_fixture_generation("entrypoints");
+
+        assert!(readme.contains("create_will"), "missing create_will: {}", readme);
+        assert!(readme.contains("get_will"), "missing get_will: {}", readme);
+        assert!(
+            !readme.contains("unrelated_public_helper"),
+            "unrelated public helper must not appear: {}",
+            readme
+        );
+    }
+
+    #[test]
+    fn parameter_types_are_rendered_without_env() {
+        let readme = run_fixture_generation("param_types");
+
+        assert!(
+            readme.contains("Vec<Vec<i128>>"),
+            "nested vector type missing: {}",
+            readme
+        );
+        assert!(
+            readme.contains("(u32, u32)"),
+            "tuple type missing: {}",
+            readme
+        );
+        assert!(
+            readme.contains("Option<soroban_sdk::String>"),
+            "optional type missing: {}",
+            readme
+        );
+        assert!(
+            !readme.contains("Env"),
+            "host Env argument must not be exposed: {}",
+            readme
+        );
+    }
+}
