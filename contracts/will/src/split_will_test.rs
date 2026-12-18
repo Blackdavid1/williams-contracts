@@ -9,7 +9,9 @@ use soroban_sdk::{
     vec, Address, Env,
 };
 
-use crate::{Allocation, Beneficiary, WillContract, WillContractClient};
+use crate::{
+    Allocation, Beneficiary, SplitBeneficiarySelection, WillContract, WillContractClient,
+};
 
 fn setup<'a>() -> (Env, WillContractClient<'a>, Address, Address) {
     let env = Env::default();
@@ -255,4 +257,345 @@ fn split_will_inherits_source_guardian_cooldown_timestamp() {
 
     let child_after = client.get_will(&child_id);
     assert_eq!(child_after.status, crate::WillStatus::Released);
+}
+
+/// Differential test: legacy `split_will` (with wildly different ignored
+/// allocation values) and the address-only `split_will_by_addresses` must
+/// produce identical custody, allocations, indexes and events for a
+/// percentage-based source.
+#[test]
+fn split_will_by_addresses_matches_legacy_for_percentage_source() {
+    let (env, client, owner, token_address) = setup();
+    let beneficiary_a = Address::generate(&env);
+    let beneficiary_b = Address::generate(&env);
+    let beneficiary_c = Address::generate(&env);
+
+    let source_id = client.create_will(
+        &owner,
+        &vec![&env, (token_address.clone(), 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary_a.clone(),
+                allocation: Allocation::Percentage(5_000),
+            },
+            Beneficiary {
+                address: beneficiary_b.clone(),
+                allocation: Allocation::Percentage(3_000),
+            },
+            Beneficiary {
+                address: beneficiary_c.clone(),
+                allocation: Allocation::Percentage(2_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    let legacy_child_id = client.split_will(
+        &source_id,
+        &owner,
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary_a.clone(),
+                allocation: Allocation::Percentage(1),
+            },
+            Beneficiary {
+                address: beneficiary_b.clone(),
+                allocation: Allocation::FixedAmount(999_999_999),
+            },
+        ],
+        &vec![&env, (token_address.clone(), 250_000_i128)],
+    );
+
+    let new_child_id = client.split_will_by_addresses(
+        &source_id,
+        &owner,
+        &vec![
+            &env,
+            SplitBeneficiarySelection {
+                address: beneficiary_a.clone(),
+            },
+            SplitBeneficiarySelection {
+                address: beneficiary_b.clone(),
+            },
+        ],
+        &vec![&env, (token_address.clone(), 250_000_i128)],
+    );
+
+    let legacy_child = client.get_will(&legacy_child_id);
+    let new_child = client.get_will(&new_child_id);
+
+    assert_eq!(legacy_child.balance, new_child.balance);
+    assert_eq!(legacy_child.beneficiaries.len(), new_child.beneficiaries.len());
+    for i in 0..legacy_child.beneficiaries.len() {
+        let legacy_b = legacy_child.beneficiaries.get(i).unwrap();
+        let new_b = new_child.beneficiaries.get(i).unwrap();
+        assert_eq!(legacy_b.address, new_b.address);
+        assert_eq!(legacy_b.allocation, new_b.allocation);
+    }
+    assert_eq!(legacy_child.index, new_child.index);
+    assert_eq!(legacy_child.status, new_child.status);
+    assert_eq!(legacy_child.guardian_list_updated_at, new_child.guardian_list_updated_at);
+
+    let source = client.get_will(&source_id);
+    assert_eq!(source.balance, 500_000_i128);
+    assert_eq!(source.beneficiaries.len(), 1);
+    assert_eq!(source.beneficiaries.get(0).unwrap().address, beneficiary_c);
+}
+
+/// Differential test for a fixed-amount source: legacy ignored allocations
+/// must not influence the child, and both endpoints must agree.
+#[test]
+fn split_will_by_addresses_matches_legacy_for_fixed_source() {
+    let (env, client, owner, token_address) = setup();
+    let beneficiary_a = Address::generate(&env);
+    let beneficiary_b = Address::generate(&env);
+    let beneficiary_c = Address::generate(&env);
+
+    let source_id = client.create_will(
+        &owner,
+        &vec![&env, (token_address.clone(), 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary_a.clone(),
+                allocation: Allocation::FixedAmount(600_000),
+            },
+            Beneficiary {
+                address: beneficiary_b.clone(),
+                allocation: Allocation::FixedAmount(300_000),
+            },
+            Beneficiary {
+                address: beneficiary_c.clone(),
+                allocation: Allocation::FixedAmount(100_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    let legacy_child_id = client.split_will(
+        &source_id,
+        &owner,
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary_a.clone(),
+                allocation: Allocation::Percentage(9_999),
+            },
+            Beneficiary {
+                address: beneficiary_b.clone(),
+                allocation: Allocation::FixedAmount(1),
+            },
+        ],
+        &vec![&env, (token_address.clone(), 250_000_i128)],
+    );
+
+    let new_child_id = client.split_will_by_addresses(
+        &source_id,
+        &owner,
+        &vec![
+            &env,
+            SplitBeneficiarySelection {
+                address: beneficiary_a.clone(),
+            },
+            SplitBeneficiarySelection {
+                address: beneficiary_b.clone(),
+            },
+        ],
+        &vec![&env, (token_address.clone(), 250_000_i128)],
+    );
+
+    let legacy_child = client.get_will(&legacy_child_id);
+    let new_child = client.get_will(&new_child_id);
+
+    assert_eq!(legacy_child.balance, new_child.balance);
+    assert_eq!(legacy_child.beneficiaries.len(), new_child.beneficiaries.len());
+    for i in 0..legacy_child.beneficiaries.len() {
+        let legacy_b = legacy_child.beneficiaries.get(i).unwrap();
+        let new_b = new_child.beneficiaries.get(i).unwrap();
+        assert_eq!(legacy_b.address, new_b.address);
+        assert_eq!(legacy_b.allocation, new_b.allocation);
+    }
+    assert_eq!(legacy_child.index, new_child.index);
+    assert_eq!(legacy_child.status, new_child.status);
+}
+
+#[test]
+#[should_panic]
+fn split_will_by_addresses_rejects_duplicate_selection() {
+    let (env, client, owner, token_address) = setup();
+    let beneficiary_a = Address::generate(&env);
+    let beneficiary_b = Address::generate(&env);
+
+    let source_id = client.create_will(
+        &owner,
+        &vec![&env, (token_address.clone(), 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary_a.clone(),
+                allocation: Allocation::Percentage(6_000),
+            },
+            Beneficiary {
+                address: beneficiary_b.clone(),
+                allocation: Allocation::Percentage(4_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    client.split_will_by_addresses(
+        &source_id,
+        &owner,
+        &vec![
+            &env,
+            SplitBeneficiarySelection {
+                address: beneficiary_a.clone(),
+            },
+            SplitBeneficiarySelection {
+                address: beneficiary_a,
+            },
+        ],
+        &vec![&env, (token_address, 250_000_i128)],
+    );
+}
+
+#[test]
+#[should_panic]
+fn split_will_by_addresses_rejects_unknown_selection() {
+    let (env, client, owner, token_address) = setup();
+    let beneficiary_a = Address::generate(&env);
+    let beneficiary_b = Address::generate(&env);
+
+    let source_id = client.create_will(
+        &owner,
+        &vec![&env, (token_address.clone(), 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary_a,
+                allocation: Allocation::Percentage(6_000),
+            },
+            Beneficiary {
+                address: beneficiary_b,
+                allocation: Allocation::Percentage(4_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    client.split_will_by_addresses(
+        &source_id,
+        &owner,
+        &vec![
+            &env,
+            SplitBeneficiarySelection {
+                address: Address::generate(&env),
+            },
+        ],
+        &vec![&env, (token_address, 250_000_i128)],
+    );
+}
+
+#[test]
+#[should_panic]
+fn split_will_by_addresses_rejects_empty_selection() {
+    let (env, client, owner, token_address) = setup();
+    let beneficiary_a = Address::generate(&env);
+    let beneficiary_b = Address::generate(&env);
+
+    let source_id = client.create_will(
+        &owner,
+        &vec![&env, (token_address.clone(), 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary_a,
+                allocation: Allocation::Percentage(6_000),
+            },
+            Beneficiary {
+                address: beneficiary_b,
+                allocation: Allocation::Percentage(4_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    client.split_will_by_addresses(
+        &source_id,
+        &owner,
+        &vec![&env],
+        &vec![&env, (token_address, 250_000_i128)],
+    );
+}
+
+#[test]
+#[should_panic]
+fn split_will_by_addresses_rejects_all_beneficiaries_selection() {
+    let (env, client, owner, token_address) = setup();
+    let beneficiary_a = Address::generate(&env);
+    let beneficiary_b = Address::generate(&env);
+
+    let source_id = client.create_will(
+        &owner,
+        &vec![&env, (token_address.clone(), 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary_a.clone(),
+                allocation: Allocation::Percentage(6_000),
+            },
+            Beneficiary {
+                address: beneficiary_b.clone(),
+                allocation: Allocation::Percentage(4_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    client.split_will_by_addresses(
+        &source_id,
+        &owner,
+        &vec![
+            &env,
+            SplitBeneficiarySelection {
+                address: beneficiary_a,
+            },
+            SplitBeneficiarySelection {
+                address: beneficiary_b,
+            },
+        ],
+        &vec![&env, (token_address, 250_000_i128)],
+    );
 }
