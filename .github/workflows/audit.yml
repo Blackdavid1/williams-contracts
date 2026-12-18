@@ -97,7 +97,6 @@ jobs:
             done
           } > "$metadata"
           cat "$metadata"
-=======
 
       - name: Run bounded fuzz campaign
         id: fuzz
