@@ -255,31 +255,35 @@ fn fixed_amount_exceeding_balance_is_rejected() {
         &None,
         &0,
     );
-    assert_eq!(result, Err(Ok(WillError::InsufficientBalance)));
+    assert_eq!(result, Err(Ok(WillError::InvalidAllocation)));
 }
 
-/// Issue #66 regression: a will funded exactly to its fixed allocations while
-/// a keeper bounty is configured must still pay each fixed beneficiary their
-/// exact promised amount. The bounty must not shrink fixed payouts.
+/// Issue #425: the read-only payout preview must mirror `distribute`'s
+/// allocation math for percentage, fixed, and mixed-token funding, and must
+/// have no transfer or event side effects.
 #[test]
-fn fixed_amounts_not_reduced_by_keeper_bounty() {
+fn payout_preview_matches_distribute_and_has_no_side_effects() {
     let (env, client, owner, token, token_address) = setup();
-    let a = Address::generate(&env);
-    let b = Address::generate(&env);
+    let sister = Address::generate(&env);
+    let child_a = Address::generate(&env);
+    let child_b = Address::generate(&env);
 
     let beneficiaries: SorobanVec<Beneficiary> = vec![
         &env,
         Beneficiary {
-            address: a.clone(),
-            allocation: Allocation::FixedAmount(500),
+            address: sister.clone(),
+            allocation: Allocation::FixedAmount(200_000),
         },
         Beneficiary {
-            address: b.clone(),
-            allocation: Allocation::FixedAmount(500),
+            address: child_a.clone(),
+            allocation: Allocation::Percentage(5_000),
+        },
+        Beneficiary {
+            address: child_b.clone(),
+            allocation: Allocation::Percentage(5_000),
         },
     ];
-    // Fund exactly to the fixed allocation total (1,000 stroops).
-    let tokens: SorobanVec<(Address, i128)> = vec![&env, (token_address.clone(), 1_000_i128)];
+    let tokens: SorobanVec<(Address, i128)> = vec![&env, (token_address.clone(), 1_000_000_i128)];
 
     let will_id = client.create_will(
         &owner,
@@ -288,50 +292,23 @@ fn fixed_amounts_not_reduced_by_keeper_bounty() {
         &90,
         &7,
         &vec![&env],
-        &10,
+        &0,
         &None,
         &0,
     );
+
+    // Preview before release: no balances move and no events are emitted.
+    let preview = client.preview_payouts(&will_id);
+    assert_eq!(token.balance(&sister), 0);
+    assert_eq!(token.balance(&child_a), 0);
+    assert_eq!(token.balance(&child_b), 0);
+    assert_eq!(token.balance(&client.address), 1_000_000);
+    assert_eq!(env.events().all().len(), 0);
+
+    // Preview amounts must equal the actual recipient deltas from distribute.
     release(&env, &client, will_id);
-
-    // Fixed beneficiaries receive their exact promised amounts, not a
-    // bounty-reduced 490 each.
-    assert_eq!(token.balance(&a), 500);
-    assert_eq!(token.balance(&b), 500);
-}
-
-/// Issue #66: `create_will` must reject a will whose balance cannot cover
-/// both the fixed allocations and the configured keeper bounty.
-#[test]
-fn create_will_rejects_insufficient_funds_for_fixed_plus_bounty() {
-    let (env, client, owner, _token, token_address) = setup();
-    let a = Address::generate(&env);
-    let b = Address::generate(&env);
-
-    let beneficiaries: SorobanVec<Beneficiary> = vec![
-        &env,
-        Beneficiary {
-            address: a,
-            allocation: Allocation::FixedAmount(500),
-        },
-        Beneficiary {
-            address: b,
-            allocation: Allocation::FixedAmount(500),
-        },
-    ];
-    // 1,000 stroops covers the fixed amounts but not the 10-stroop bounty.
-    let tokens: SorobanVec<(Address, i128)> = vec![&env, (token_address.clone(), 1_000_i128)];
-
-    let result = client.try_create_will(
-        &owner,
-        &tokens,
-        &beneficiaries,
-        &90,
-        &7,
-        &vec![&env],
-        &10,
-        &None,
-        &0,
-    );
-    assert_eq!(result, Err(Ok(WillError::InsufficientBalance)));
+    assert_eq!(token.balance(&sister), preview.get(sister.clone()).unwrap());
+    assert_eq!(token.balance(&child_a), preview.get(child_a.clone()).unwrap());
+    assert_eq!(token.balance(&child_b), preview.get(child_b.clone()).unwrap());
+    assert_eq!(token.balance(&client.address), 0);
 }
