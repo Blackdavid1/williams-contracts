@@ -171,3 +171,76 @@ fn will_created_event_with_guardians_included() {
         "will_created must carry the beneficiary list even when guardians are set"
     );
 }
+
+/// Verify that assigning the same delegate twice emits only one `delegate_set`
+/// event, and clearing twice emits only one `delegate_cleared` event.
+#[test]
+fn duplicate_delegate_assignment_emits_single_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(CREATED_AT);
+
+    let owner = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(owner.clone());
+    let token_address = sac.address();
+    StellarAssetClient::new(&env, &token_address).mint(&owner, &1_000_000_000);
+
+    let contract_id = env.register(WillContract, ());
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let beneficiary = Address::generate(&env);
+    let beneficiaries = vec![
+        &env,
+        Beneficiary {
+            address: beneficiary.clone(),
+            allocation: Allocation::Percentage(10_000),
+        },
+    ];
+    let tokens = vec![&env, (token_address, 1_000_000_i128)];
+
+    let will_id = client.create_will(
+        &owner,
+        &tokens,
+        &beneficiaries,
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    let delegate = Address::generate(&env);
+
+    // Two consecutive identical assignments should emit only one delegate_set.
+    client.set_delegate(&will_id, &owner, &Some(delegate.clone()));
+    client.set_delegate(&will_id, &owner, &Some(delegate.clone()));
+
+    let set_events = ev::find_events(
+        &env,
+        symbol_short!("delegate_set"),
+        Some(will_id),
+        "delegate_set",
+    );
+    assert_eq!(
+        set_events.len(),
+        1,
+        "duplicate delegate assignment must emit only one delegate_set event"
+    );
+
+    // Two consecutive clears should emit only one delegate_cleared.
+    client.set_delegate(&will_id, &owner, &None);
+    client.set_delegate(&will_id, &owner, &None);
+
+    let cleared_events = ev::find_events(
+        &env,
+        symbol_short!("delegate_cleared"),
+        Some(will_id),
+        "delegate_cleared",
+    );
+    assert_eq!(
+        cleared_events.len(),
+        1,
+        "duplicate delegate clear must emit only one delegate_cleared event"
+    );
+}

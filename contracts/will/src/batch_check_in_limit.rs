@@ -8,6 +8,21 @@ use crate::errors::WillError;
 /// Maximum number of will IDs a single `batch_check_in` call may process.
 pub const MAX_BATCH_CHECK_IN: u32 = 50;
 
+/// Per-ID outcome of a `batch_check_in` attempt (#436).
+///
+/// Schedulers can reconcile each requested ID with the resulting contract
+/// state instead of inferring which items advanced from a single count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[soroban_sdk::contracttype]
+pub enum BatchCheckInOutcome {
+    /// The will was already checked in at the current timestamp; no state change.
+    Unchanged,
+    /// The will was checked in and `last_checkin` advanced to `now`.
+    CheckedIn,
+    /// The will is not eligible for check-in (e.g. not active / not found).
+    Ineligible,
+}
+
 /// Panics with [`WillError::BatchTooLarge`] if `len` exceeds [`MAX_BATCH_CHECK_IN`].
 pub fn assert_within_limit(env: &Env, len: u32) {
     if len > MAX_BATCH_CHECK_IN {
