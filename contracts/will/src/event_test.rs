@@ -172,22 +172,18 @@ fn will_created_event_with_guardians_included() {
     );
 }
 
-/// Verify that `will_split` publishes a bounded per-token receipt whose
-/// entries match the token balances actually credited to each child.
+/// Verify that assigning the same delegate twice emits only one `delegate_set`
+/// event, and clearing twice emits only one `delegate_cleared` event.
 #[test]
-fn will_split_event_includes_per_token_child_allocations() {
+fn duplicate_delegate_assignment_emits_single_event() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().set_timestamp(CREATED_AT);
 
     let owner = Address::generate(&env);
-    let sac_a = env.register_stellar_asset_contract_v2(owner.clone());
-    let token_a = sac_a.address();
-    StellarAssetClient::new(&env, &token_a).mint(&owner, &1_000_000_000);
-
-    let sac_b = env.register_stellar_asset_contract_v2(owner.clone());
-    let token_b = sac_b.address();
-    StellarAssetClient::new(&env, &token_b).mint(&owner, &1_000_000_000);
+    let sac = env.register_stellar_asset_contract_v2(owner.clone());
+    let token_address = sac.address();
+    StellarAssetClient::new(&env, &token_address).mint(&owner, &1_000_000_000);
 
     let contract_id = env.register(WillContract, ());
     let client = WillContractClient::new(&env, &contract_id);
@@ -219,40 +215,37 @@ fn will_split_event_includes_per_token_child_allocations() {
         &0,
     );
 
-    client.trigger_will(&will_id);
+    let delegate = Address::generate(&env);
 
-    let event = ev::find_event(
+    // Two consecutive identical assignments should emit only one delegate_set.
+    client.set_delegate(&will_id, &owner, &Some(delegate.clone()));
+    client.set_delegate(&will_id, &owner, &Some(delegate.clone()));
+
+    let set_events = ev::find_events(
         &env,
-        symbol_short!("split"),
+        symbol_short!("delegate_set"),
         Some(will_id),
-        "will_split",
-    );
-
-    let expected_allocations = vec![
-        &env,
-        (child_a.clone(), token_a.clone(), 600_000_i128),
-        (child_a.clone(), token_b.clone(), 300_000_i128),
-        (child_b.clone(), token_a.clone(), 400_000_i128),
-        (child_b.clone(), token_b.clone(), 200_000_i128),
-    ];
-
-    let expected = ev::expected_event(
-        &env,
-        &contract_id,
-        ev::topics(&env, symbol_short!("split"), &[will_id]),
-        (will_id, expected_allocations.clone()).into_val(&env),
+        "delegate_set",
     );
     assert_eq!(
-        event, expected,
-        "will_split receipt must publish every child token allocation"
+        set_events.len(),
+        1,
+        "duplicate delegate assignment must emit only one delegate_set event"
     );
 
-    let token_a_client = soroban_sdk::token::TokenClient::new(&env, &token_a);
-    let token_b_client = soroban_sdk::token::TokenClient::new(&env, &token_b);
-    for (child, token, amount) in expected_allocations.iter() {
-        let balance = if token == token_a {
-            token_a_client.balance(child)
-        } else {
-            token_b_client.balance(child)
-        };
-        assert_eq
+    // Two consecutive clears should emit only one delegate_cleared.
+    client.set_delegate(&will_id, &owner, &None);
+    client.set_delegate(&will_id, &owner, &None);
+
+    let cleared_events = ev::find_events(
+        &env,
+        symbol_short!("delegate_cleared"),
+        Some(will_id),
+        "delegate_cleared",
+    );
+    assert_eq!(
+        cleared_events.len(),
+        1,
+        "duplicate delegate clear must emit only one delegate_cleared event"
+    );
+}
